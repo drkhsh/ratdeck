@@ -668,6 +668,18 @@ void setup() {
         Serial.printf("[LXMF] Message from %s\n", msg.sourceHash.toHex().substr(0, 8).c_str());
         ui.lvTabBar().setUnreadCount(LvTabBar::TAB_MSGS, lxmf.unreadCount());
         audio.requestMessage();
+        // Try identity cache; fall back to path request to get the announce.
+        if (msg.incoming && announceManager) {
+            std::string srcHex = msg.sourceHash.toHex();
+            if (announceManager->lookupName(srcHex).empty()) {
+                std::string harvested = announceManager->harvestNameFromIdentity(msg.sourceHash);
+                if (harvested.empty()) {
+                    Serial.printf("[LXMF] Unknown sender %s, requesting path/announce\n",
+                                  srcHex.substr(0, 12).c_str());
+                    lxmf.requestPathThrottled(msg.sourceHash);
+                }
+            }
+        }
     });
     // Pre-cache unread counts so first tab switch to Messages is instant
     lxmf.unreadCount();

@@ -428,6 +428,31 @@ std::string AnnounceManager::lookupName(const std::string& hexHash) const {
     return "";
 }
 
+std::string AnnounceManager::harvestNameFromIdentity(const RNS::Bytes& destHash) {
+    RNS::Bytes app_data = RNS::Identity::recall_app_data(destHash);
+    if (!app_data || app_data.size() == 0) return "";
+    std::string raw = extractMsgPackName(app_data.data(), app_data.size());
+    if (raw.empty()) {
+        bool isText = app_data.size() > 0 && app_data.size() <= 32;
+        for (size_t i = 0; isText && i < app_data.size(); i++) {
+            uint8_t c = app_data.data()[i];
+            if (c < 0x20 || c > 0x7E) isText = false;
+        }
+        if (isText) raw = app_data.toString();
+    }
+    std::string name = sanitizeName(raw);
+    if (name.empty()) return "";
+    std::string destHex = destHash.toHex();
+    auto nc = _nameCache.find(destHex);
+    if (nc == _nameCache.end() || nc->second != name) {
+        _nameCache[destHex] = name;
+        _nameCacheDirty = true;
+        Serial.printf("[ANNOUNCE] Harvested name '%s' for %s from identity cache\n",
+                      name.c_str(), destHex.substr(0, 12).c_str());
+    }
+    return name;
+}
+
 void AnnounceManager::saveNameCache() {
     JsonDocument doc;
     for (auto& kv : _nameCache) {

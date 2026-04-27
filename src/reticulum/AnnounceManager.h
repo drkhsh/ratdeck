@@ -46,6 +46,10 @@ public:
     void saveNameCache();
     void loadNameCache();
 
+    // Pull app_data from RNS::Identity::recall_app_data() and parse as name;
+    // inserts into the name cache. Returns harvested name or empty string.
+    std::string harvestNameFromIdentity(const RNS::Bytes& destHash);
+
     const std::vector<DiscoveredNode>& nodes() const { return _nodes; }
     int nodeCount() const { return _nodes.size(); }
     int nodesOnlineSince(unsigned long maxAgeMs) const;

@@ -40,6 +40,9 @@ public:
     bool deleteConversation(const std::string& peerHex);
     const ConversationSummary* getConversationSummary(const std::string& peerHex) const;
 
+    // Gated by PATH_REQUEST_THROTTLE_MS per destination; safe to call repeatedly.
+    void requestPathThrottled(const RNS::Bytes& destHash);
+
 private:
     bool sendDirect(LXMFMessage& msg);
     bool ensureOutboundLink(const RNS::Destination& dest, const RNS::Bytes& destHash, const char* reason);
@@ -97,7 +100,6 @@ private:
     static constexpr size_t        PATH_REQ_MAP_MAX          = 40;
     std::map<std::string, unsigned long> _lastPathRequestMs;
     unsigned long _lastPathSweepMs = 0;
-    void requestPathThrottled(const RNS::Bytes& destHash);
     void forcePathRefresh(const RNS::Bytes& destHash);
     void sweepPathRequests(unsigned long now);
 
