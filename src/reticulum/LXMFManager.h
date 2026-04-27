@@ -66,5 +66,28 @@ private:
     static void onProofTimeout(const RNS::PacketReceipt& r);
     void registerProofTracking(RNS::PacketReceipt& receipt, const LXMFMessage& msg);
 
+    // Path-staleness recovery: how long to wait for a delivery proof
+    // before treating the cached path as stale, dropping it, and trying
+    // again. Tuned for LoRa round-trips, not internet timings.
+    static constexpr unsigned long PROOF_WAIT_MS            = 12000;
+    // Don't spam path requests for the same destination — at most one
+    // every PATH_REQUEST_THROTTLE_MS, except after an explicit drop.
+    static constexpr unsigned long PATH_REQUEST_THROTTLE_MS = 15000;
+    // Total opportunistic attempts before hard-failing a message. Each
+    // attempt is one send + one PROOF_WAIT_MS window.
+    static constexpr int           MAX_OPPORTUNISTIC_ATTEMPTS = 5;
+
+    // Per-destination path-request rate limit timestamps (millis()).
+    std::map<std::string, unsigned long> _lastPathRequestMs;
+    void requestPathThrottled(const RNS::Bytes& destHash);
+    void forcePathRefresh(const RNS::Bytes& destHash);
+
+    // Set of queued messages that registered a PacketReceipt and therefore
+    // expect a delivery proof. Resource-transfer sends don't, and shouldn't
+    // be retried by the stale-path recovery logic. Key shape:
+    // destHashHex + ":" + integer-timestamp.
+    std::set<std::string> _proofTrackable;
+    static std::string proofKey(const LXMFMessage& msg);
+
     static LXMFManager* _instance;
 };
