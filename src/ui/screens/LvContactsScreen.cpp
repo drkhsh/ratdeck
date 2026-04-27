@@ -192,6 +192,14 @@ void LvContactsScreen::rebuildList() {
                 self->_onSelect(self->_am->nodes()[nodeIdx].hash.toHex());
             }
         }, LV_EVENT_CLICKED, this);
+        // Touch long-press parity: focus the row + flip _focusActive so
+        // the existing trackball long-press path runs unmodified.
+        lv_obj_add_event_cb(row, [](lv_event_t* e) {
+            auto* self = (LvContactsScreen*)lv_event_get_user_data(e);
+            lv_group_focus_obj(lv_event_get_target(e));
+            self->_focusActive = true;
+            self->handleLongPress();
+        }, LV_EVENT_LONG_PRESSED, this);
 
         lv_group_add_obj(LvInput::group(), row);
         lv_obj_add_event_cb(row, [](lv_event_t* e) {
