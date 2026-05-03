@@ -66,5 +66,23 @@ private:
     static void onProofTimeout(const RNS::PacketReceipt& r);
     void registerProofTracking(RNS::PacketReceipt& receipt, const LXMFMessage& msg);
 
+    // Stale-path recovery, tuned for LoRa round-trips.
+    static constexpr unsigned long PROOF_WAIT_MS               = 12000;
+    static constexpr unsigned long PATH_REQUEST_THROTTLE_MS    = 15000;
+    static constexpr int           MAX_OPPORTUNISTIC_ATTEMPTS  = 5;
+    static constexpr unsigned long PATH_REQ_ENTRY_MAX_AGE_MS   = 60000;
+
+    std::map<std::string, unsigned long> _lastPathRequestMs;
+    unsigned long _lastPathSweepMs = 0;
+    void requestPathThrottled(const RNS::Bytes& destHash);
+    void forcePathRefresh(const RNS::Bytes& destHash);
+    void sweepPathRequests(unsigned long now);
+
+    // Sends that registered a PacketReceipt and therefore expect a proof.
+    // Resource transfers don't, and must skip the stale-path retry loop
+    // or we'd tear down a healthy link. Key: destHashHex:integer-timestamp.
+    std::set<std::string> _proofTrackable;
+    static std::string proofKey(const LXMFMessage& msg);
+
     static LXMFManager* _instance;
 };

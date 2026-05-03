@@ -3,6 +3,7 @@
 #include "config/Config.h"
 #include <Transport.h>
 #include <time.h>
+#include <math.h>
 
 LXMFManager* LXMFManager::_instance = nullptr;
 std::map<std::string, LXMFManager::PendingProof> LXMFManager::_pendingProofs;
@@ -22,38 +23,132 @@ void LXMFManager::loop() {
     int processed = 0;
 
     for (auto it = _outQueue.begin(); it != _outQueue.end(); ) {
-        // Time-budgeted: process up to 3 messages within 10ms
         if (processed >= 3 || (processed > 0 && millis() - now >= 10)) break;
 
         LXMFMessage& msg = *it;
+        std::string peerHex = msg.destHash.toHex();
 
-        // Per-message retry cooldown: 2 seconds between attempts
-        if (msg.retries > 0 && (millis() - msg.lastRetryMs) < 2000) { ++it; continue; }
+        if (msg.status == LXMFStatus::DELIVERED) {
+            _proofTrackable.erase(proofKey(msg));
+            it = _outQueue.erase(it);
+            continue;
+        }
 
-        msg.lastRetryMs = millis();
-
-        if (sendDirect(msg)) {
-            processed++;
-            Serial.printf("[LXMF] Queue drain: status=%s dest=%s\n",
-                          msg.statusStr(), msg.destHash.toHex().substr(0, 8).c_str());
-
-            // Persist updated status to disk so reloads don't revert to QUEUED
-            std::string peerHex = msg.destHash.toHex();
+        if (msg.status == LXMFStatus::FAILED) {
             if (_store && msg.savedCounter > 0) {
                 _store->updateMessageStatusByCounter(peerHex, msg.savedCounter, false, msg.status);
             } else if (_store) {
                 _store->updateMessageStatus(peerHex, msg.timestamp, false, msg.status);
             }
-
-            if (_statusCb) {
-                _statusCb(peerHex, msg.timestamp, msg.status);
-            }
+            if (_statusCb) _statusCb(peerHex, msg.timestamp, msg.status);
+            _proofTrackable.erase(proofKey(msg));
             it = _outQueue.erase(it);
+            continue;
+        }
+
+        // Sent: wait PROOF_WAIT_MS for onProofDelivered to flip us to
+        // DELIVERED. On expiry, treat the path as stale and re-attempt.
+        // Sends with no PacketReceipt (resource transfers) skip the retry.
+        if (msg.status == LXMFStatus::SENT) {
+            if (_proofTrackable.count(proofKey(msg)) == 0) {
+                if (_store && msg.savedCounter > 0) {
+                    _store->updateMessageStatusByCounter(peerHex, msg.savedCounter, false, msg.status);
+                } else if (_store) {
+                    _store->updateMessageStatus(peerHex, msg.timestamp, false, msg.status);
+                }
+                if (_statusCb) _statusCb(peerHex, msg.timestamp, msg.status);
+                it = _outQueue.erase(it);
+                continue;
+            }
+            if (millis() - msg.lastRetryMs < PROOF_WAIT_MS) { ++it; continue; }
+            msg.retries++;
+            if (msg.retries >= MAX_OPPORTUNISTIC_ATTEMPTS) {
+                Serial.printf("[LXMF] No delivery proof after %d attempts — FAILED dest=%s\n",
+                              msg.retries, peerHex.substr(0, 12).c_str());
+                msg.status = LXMFStatus::FAILED;
+                ++it;
+                continue;
+            }
+            Serial.printf("[LXMF] Proof timeout, dropping stale path & retrying (#%d) dest=%s\n",
+                          msg.retries, peerHex.substr(0, 12).c_str());
+            forcePathRefresh(msg.destHash);
+            msg.status = LXMFStatus::QUEUED;
+            msg.lastRetryMs = millis();
+            ++it;
+            continue;
+        }
+
+        if (msg.retries > 0 && (millis() - msg.lastRetryMs) < 2000) { ++it; continue; }
+        msg.lastRetryMs = millis();
+
+        if (!RNS::Transport::has_path(msg.destHash)) {
+            requestPathThrottled(msg.destHash);
+            ++it;
+            continue;
+        }
+
+        if (sendDirect(msg)) {
+            processed++;
+            Serial.printf("[LXMF] Queue drain: status=%s dest=%s\n",
+                          msg.statusStr(), peerHex.substr(0, 8).c_str());
+
+            if (_store && msg.savedCounter > 0) {
+                _store->updateMessageStatusByCounter(peerHex, msg.savedCounter, false, msg.status);
+            } else if (_store) {
+                _store->updateMessageStatus(peerHex, msg.timestamp, false, msg.status);
+            }
+            if (_statusCb) _statusCb(peerHex, msg.timestamp, msg.status);
+
+            if (msg.status == LXMFStatus::SENT) {
+                // Reuse lastRetryMs as the proof-wait start time.
+                msg.lastRetryMs = millis();
+                ++it;
+            } else if (msg.status == LXMFStatus::FAILED) {
+                ++it;
+            } else {
+                it = _outQueue.erase(it);
+            }
         } else {
-            // sendDirect returned false — message stays in queue, try next
             ++it;
         }
     }
+}
+
+void LXMFManager::requestPathThrottled(const RNS::Bytes& destHash) {
+    std::string key = destHash.toHex();
+    unsigned long now = millis();
+    sweepPathRequests(now);
+    auto it = _lastPathRequestMs.find(key);
+    if (it != _lastPathRequestMs.end() && now - it->second < PATH_REQUEST_THROTTLE_MS) {
+        return;
+    }
+    _lastPathRequestMs[key] = now;
+    RNS::Transport::request_path(destHash);
+    Serial.printf("[LXMF] request_path %s\n", key.substr(0, 12).c_str());
+}
+
+void LXMFManager::sweepPathRequests(unsigned long now) {
+    if (now - _lastPathSweepMs < PATH_REQ_ENTRY_MAX_AGE_MS) return;
+    _lastPathSweepMs = now;
+    for (auto it = _lastPathRequestMs.begin(); it != _lastPathRequestMs.end(); ) {
+        if (now - it->second > PATH_REQ_ENTRY_MAX_AGE_MS) {
+            it = _lastPathRequestMs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void LXMFManager::forcePathRefresh(const RNS::Bytes& destHash) {
+    // Bypass the throttle but stamp it so a follow-up tick won't double-emit.
+    // Deliberately not calling Transport::remove_path: in microReticulum that
+    // also deletes the cached announce-packet file, which would erode our
+    // ability to answer path requests from peers. The request_path response
+    // overwrites the existing entry without that side effect.
+    _lastPathRequestMs[destHash.toHex()] = millis();
+    RNS::Transport::request_path(destHash);
+    Serial.printf("[LXMF] path refresh (request only) for %s\n",
+                  destHash.toHex().substr(0, 12).c_str());
 }
 
 bool LXMFManager::sendMessage(const RNS::Bytes& destHash, const std::string& content, const std::string& title) {
@@ -73,14 +168,12 @@ bool LXMFManager::sendMessage(const RNS::Bytes& destHash, const std::string& con
     msg.status = LXMFStatus::QUEUED;
     if ((int)_outQueue.size() >= RATDECK_MAX_OUTQUEUE) { _outQueue.pop_front(); }
     _outQueue.push_back(msg);
-    // Immediately save with QUEUED status so it appears in getMessages() right away
-    // Save the queue copy so savedCounter propagates back to the queued message
+    // Save the queue copy so savedCounter propagates back to it.
     if (_store) { _store->saveMessage(_outQueue.back()); }
 
-    // Proactively request path so it's ready when sendDirect runs
     if (!RNS::Transport::has_path(destHash)) {
-        RNS::Transport::request_path(destHash);
-        Serial.printf("[LXMF] Message queued for %s — requesting path\n",
+        requestPathThrottled(destHash);
+        Serial.printf("[LXMF] Message queued for %s — path request issued\n",
                       destHash.toHex().substr(0, 8).c_str());
     }
     return true;
@@ -369,6 +462,11 @@ void LXMFManager::registerProofTracking(RNS::PacketReceipt& receipt, const LXMFM
     receipt.set_delivery_callback(&LXMFManager::onProofDelivered);
     receipt.set_timeout(60);
     receipt.set_timeout_callback(&LXMFManager::onProofTimeout);
+    _proofTrackable.insert(proofKey(msg));
+}
+
+std::string LXMFManager::proofKey(const LXMFMessage& msg) {
+    return msg.destHash.toHex() + ":" + msg.messageId.toHex();
 }
 
 void LXMFManager::onProofDelivered(const RNS::PacketReceipt& r) {
@@ -385,14 +483,23 @@ void LXMFManager::onProofDelivered(const RNS::PacketReceipt& r) {
     if (_instance->_statusCb) {
         _instance->_statusCb(p.peerHex, p.timestamp, LXMFStatus::DELIVERED);
     }
+    // Flip the in-queue copy so the proof-wait loop drops it next tick.
+    for (auto& m : _instance->_outQueue) {
+        if (!m.incoming
+            && m.destHash.toHex() == p.peerHex
+            && fabs(m.timestamp - p.timestamp) < 1.0) {
+            m.status = LXMFStatus::DELIVERED;
+            break;
+        }
+    }
     Serial.printf("[LXMF] DELIVERED proof for %s @ %.0f\n",
                   p.peerHex.substr(0, 12).c_str(), p.timestamp);
 }
 
 void LXMFManager::onProofTimeout(const RNS::PacketReceipt& r) {
-    // No proof within window — leave status as SENT (over LoRa, lack of
-    // proof doesn't mean undelivered). Just clear the pending entry so the
-    // map doesn't leak.
+    // Cleanup only — the loop's PROOF_WAIT_MS already drove status changes.
+    // This 60s receipt timeout fires for stale receipts after we've already
+    // re-sent and registered a new one.
     if (!_instance) return;
     _pendingProofs.erase(r.hash().toHex());
 }
