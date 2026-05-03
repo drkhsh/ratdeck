@@ -46,6 +46,7 @@
 #include "reticulum/IdentityManager.h"
 #include "transport/LoRaInterface.h"
 #include "transport/WiFiInterface.h"
+#include <WiFiMulti.h>
 #include "transport/TCPClientInterface.h"
 #include "transport/BLEInterface.h"
 #include "transport/AutoInterfaceWrapper.h"
@@ -54,6 +55,7 @@
 #include "audio/AudioNotify.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <atomic>
 #include <list>
 #include <esp_system.h>
 #include <freertos/task.h>
@@ -121,8 +123,44 @@ bool radioOnline = false;
 bool bootComplete = false;
 bool bootLoopRecovery = false;
 bool wifiSTAStarted = false;
+WiFiMulti wifiMulti;
 bool wifiSTAConnected = false;
 unsigned long lastAutoAnnounce = 0;
+
+// STA reconnect: scheduled by onWiFiEvent, fired by loop().
+std::atomic<bool> wifiNeedsReconnect{false};
+std::atomic<unsigned long> wifiReconnectAt{0};
+std::atomic<uint8_t> wifiReconnectAttempt{0};
+constexpr unsigned long WIFI_BACKOFF_MS[4] = {5000, 15000, 60000, 300000};
+// Floor on the next begin() so lwIP can unwind the netif first.
+constexpr unsigned long WIFI_NETIF_SETTLE_MS = 1500;
+
+static void onWiFiEvent(WiFiEvent_t event) {
+    switch (event) {
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+            // Our own disconnect() below generates another STA_DISCONNECTED;
+            // ignore it so the deadline doesn't get pushed to the backoff cap.
+            if (wifiNeedsReconnect) break;
+            // Drop the netif and clear stale AP info before the next begin().
+            WiFi.disconnect(false, true);
+            uint8_t attempt = wifiReconnectAttempt;
+            uint8_t idx = attempt < 4 ? attempt : 3;
+            unsigned long backoff = WIFI_BACKOFF_MS[idx];
+            if (backoff < WIFI_NETIF_SETTLE_MS) backoff = WIFI_NETIF_SETTLE_MS;
+            wifiReconnectAt = millis() + backoff;
+            wifiNeedsReconnect = true;
+            if (attempt < 4) wifiReconnectAttempt = attempt + 1;
+            break;
+        }
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP6:
+            wifiNeedsReconnect = false;
+            wifiReconnectAttempt = 0;
+            break;
+        default:
+            break;
+    }
+}
 unsigned long lastStatusUpdate = 0;
 constexpr unsigned long STATUS_UPDATE_MS = 1000;                // 1 Hz status bar update
 unsigned long lastHeartbeat = 0;
@@ -631,20 +669,26 @@ void setup() {
         ui.lvStatusBar().setWiFiActive(true);
     } else if (wifiMode == RAT_WIFI_STA) {
         lvBootScreen.setProgress(0.87f, "WiFi STA starting...");
-        // WiFi is enabled but not yet connected — indicator will be yellow
-        if (!userConfig.settings().wifiSTASSID.isEmpty()) {
+        auto& nets = userConfig.settings().wifiSTANetworks;
+        int registered = 0;
+        for (auto& n : nets) {
+            if (n.ssid.isEmpty()) continue;
+            wifiMulti.addAP(n.ssid.c_str(), n.password.c_str());
+            registered++;
+        }
+        if (registered > 0) {
             WiFi.mode(WIFI_STA);
-            WiFi.setAutoReconnect(true);
-            // AutoInterface needs an IPv6 link-local address.  Must be enabled
-            // BEFORE WiFi.begin() so SLAAC starts on STA association.
+            // Drive reconnects from onWiFiEvent + main loop with backoff.
+            WiFi.onEvent(onWiFiEvent);
+            // AutoInterface needs an IPv6 link-local address. Must be enabled
+            // before the first association so SLAAC starts in time.
             if (userConfig.settings().autoIfaceEnabled) {
                 WiFi.enableIpV6();
                 Serial.println("[WIFI] IPv6 enabled (AutoInterface ON)");
             }
-            WiFi.begin(userConfig.settings().wifiSTASSID.c_str(),
-                       userConfig.settings().wifiSTAPassword.c_str());
+            wifiMulti.run(5000);
             wifiSTAStarted = true;
-            Serial.printf("[WIFI] STA: %s\n", userConfig.settings().wifiSTASSID.c_str());
+            Serial.printf("[WIFI] STA: %d saved network(s) registered\n", registered);
         }
     } else {
         lvBootScreen.setProgress(0.87f, "WiFi disabled");
@@ -1045,6 +1089,12 @@ void loop() {
 
     // 7. WiFi STA connection handler
     if (wifiSTAStarted) {
+        if (wifiNeedsReconnect && WiFi.status() != WL_CONNECTED &&
+            (long)(millis() - wifiReconnectAt) >= 0) {
+            wifiNeedsReconnect = false;
+            Serial.printf("[WIFI] Reconnect attempt #%u\n", (unsigned)wifiReconnectAttempt);
+            wifiMulti.run(2000);
+        }
         bool connected = (WiFi.status() == WL_CONNECTED);
         if (connected && !wifiSTAConnected) {
             wifiSTAConnected = true;
