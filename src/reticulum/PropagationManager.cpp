@@ -2,10 +2,12 @@
 
 #include "ReticulumManager.h"
 #include "LXMFManager.h"
+#include "LXStamper.h"
 #include "storage/FlashStore.h"
 
 #include <ArduinoJson.h>
 #include <MsgPack.h>
+#include <mbedtls/sha256.h>
 #include <algorithm>
 
 PropagationManager* PropagationManager::_activeInstance = nullptr;
@@ -118,7 +120,7 @@ void PropagationManager::tickAutoSync() {
 }
 
 void PropagationManager::startSyncFor(PropagationNode& node) {
-    _activeNode = &node;
+    _activeNodeHash = node.destHash;
     _activeInstance = this;
     _stepStartedMs = millis();
     _resolveAttempts = 0;
@@ -140,13 +142,14 @@ void PropagationManager::startSyncFor(PropagationNode& node) {
 }
 
 void PropagationManager::advance() {
-    if (!_activeNode) { _step = SyncStep::Idle; _state = PropSyncState::Idle; return; }
+    PropagationNode* node = activeNode();
+    if (!node) { _step = SyncStep::Idle; _state = PropSyncState::Idle; return; }
     unsigned long now = millis();
 
     switch (_step) {
         case SyncStep::Resolving: {
-            RNS::Identity id = RNS::Identity::recall(_activeNode->destHash);
-            bool path = RNS::Transport::has_path(_activeNode->destHash);
+            RNS::Identity id = RNS::Identity::recall(node->destHash);
+            bool path = RNS::Transport::has_path(node->destHash);
             if (id && path) {
                 _activeDest = RNS::Destination(id, RNS::Type::Destination::OUT,
                                                RNS::Type::Destination::SINGLE,
@@ -156,7 +159,7 @@ void PropagationManager::advance() {
                 _stepStartedMs = now;
                 _state = PropSyncState::Connecting;
                 Serial.printf("[PROP] linking to %s\n",
-                              bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+                              bytesToHex(node->destHash).substr(0, 8).c_str());
                 return;
             }
             if ((now - _stepStartedMs) >= RESOLVE_TIMEOUT_MS) {
@@ -166,7 +169,7 @@ void PropagationManager::advance() {
             // Periodic re-request while we wait
             if (_resolveAttempts < MAX_RESOLVE_REQUESTS &&
                 (now - _stepStartedMs) >= (unsigned long)_resolveAttempts * RESOLVE_RETRY_MS) {
-                RNS::Transport::request_path(_activeNode->destHash);
+                RNS::Transport::request_path(node->destHash);
                 _resolveAttempts++;
             }
             return;
@@ -197,6 +200,33 @@ void PropagationManager::advance() {
             return;
         }
         case SyncStep::Sending: {
+            // PoW worker driving an outbound message — don't touch the queue
+            // while the worker is still running.
+            PowState ps = _powState.load();
+            if (ps == PowState::Running) {
+                // Sanity: bail if the worker has been spinning for too long
+                // (e.g. stamp_cost too high for this hardware).
+                if ((now - _powStartedMs) > 10UL * 60UL * 1000UL) {
+                    Serial.println("[PROP] PoW exceeded 10 min — aborting");
+                    cancelPow();
+                    if (!_outQueue.empty()) { _outQueue.pop_front(); persistOutQueue(); }
+                    _stepStartedMs = now;
+                }
+                return;
+            }
+            if (ps == PowState::Done) {
+                finalizeStampedSend();
+                return;
+            }
+            if (ps == PowState::Aborted || ps == PowState::Failed) {
+                Serial.printf("[PROP] PoW ended without stamp (state=%d) — dropping\n", (int)ps);
+                _powState.store(PowState::Idle);
+                _stampingLxmData.clear();
+                if (!_outQueue.empty()) { _outQueue.pop_front(); persistOutQueue(); }
+                _stepStartedMs = now;
+                return;
+            }
+
             if (_resourceInFlight) {
                 // Resources can take seconds; bail if the link dies or the
                 // transfer stalls beyond the request timeout.
@@ -216,7 +246,7 @@ void PropagationManager::advance() {
                         _outQueue.pop_front();
                         persistOutQueue();
                     }
-                    _stepStartedMs = 0;
+                    _stepStartedMs = now;
                 }
                 return;
             }
@@ -238,9 +268,10 @@ void PropagationManager::advance() {
 }
 
 void PropagationManager::handleLinkEstablished() {
-    if (!_activeNode || !_activeLink || !_rns) { abortSync("no active state"); return; }
+    PropagationNode* node = activeNode();
+    if (!node || !_activeLink || !_rns) { abortSync("no active state"); return; }
     Serial.printf("[PROP] link ACTIVE to %s — identifying\n",
-                  bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+                  bytesToHex(node->destHash).substr(0, 8).c_str());
     _activeLink.identify(_rns->identity());
     issueListRequest();
 }
@@ -300,6 +331,13 @@ void PropagationManager::handleListResponse(const RNS::Bytes& payload) {
                    ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
         else { Serial.printf("[PROP] list element type unexpected: 0x%02X\n", bt); break; }
         if (off + blen > len || blen == 0) break;
+        // transient_ids are SHA256-truncated — always 32 bytes per spec. Drop anything else.
+        if (blen != 32) {
+            Serial.printf("[PROP] list element wrong size %u (expected 32) — dropping\n",
+                          (unsigned)blen);
+            off += blen;
+            continue;
+        }
         RNS::Bytes tid(p + off, blen);
         off += blen;
         if (isDeliveredId(tid)) _havesList.push_back(tid);
@@ -322,7 +360,9 @@ void PropagationManager::handleListFailed() {
 
 void PropagationManager::issueFetchRequest() {
     // [wants, [], transfer_kb] — haves sent in separate purge request after ingest.
-    uint32_t kb = _activeNode->transferLimitKb > 0 ? _activeNode->transferLimitKb : 32;
+    PropagationNode* node = activeNode();
+    if (!node) { abortSync("active node lost"); return; }
+    uint32_t kb = node->transferLimitKb > 0 ? node->transferLimitKb : 32;
     MsgPack::Packer packer;
     packer.pack(MsgPack::arr_size_t(3));
     packer.pack(MsgPack::arr_size_t(_wantsList.size()));
@@ -396,9 +436,18 @@ void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
         }
 
         RNS::Bytes encrypted(blob + 16, blobLen - 16);
-        RNS::Bytes plaintext = _rns->destination().decrypt(encrypted);
-        if (plaintext.size() < 80) {
-            Serial.printf("[PROP] blob[%d] decrypt failed (got %d bytes)\n",
+        RNS::Bytes plaintext{RNS::Type::NONE};
+        try {
+            plaintext = _rns->destination().decrypt(encrypted);
+        } catch (...) {
+            Serial.printf("[PROP] blob[%d] decrypt threw — dropping\n", (int)i);
+            dropped++;
+            continue;
+        }
+        // Spec floor (LXMRouter.py:2316): plaintext must be >= 96
+        // ([src:16] + [sig:64] + minimum 16 bytes msgpack content).
+        if (plaintext.size() < 96) {
+            Serial.printf("[PROP] blob[%d] decrypt too short (%d bytes) — dropping\n",
                           (int)i, (int)plaintext.size());
             dropped++;
             continue;
@@ -418,7 +467,7 @@ void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
         ingestedIds.push_back(transientId);
         ingested++;
     }
-    _activeNode->messagesReceived += ingested;
+    if (auto* node = activeNode()) node->messagesReceived += ingested;
     Serial.printf("[PROP] fetch done: ingested=%d dropped=%d\n", ingested, dropped);
 
     if (!ingestedIds.empty()) {
@@ -462,9 +511,11 @@ void PropagationManager::handleFetchFailed() {
 }
 
 void PropagationManager::completeSync() {
+    PropagationNode* node = activeNode();
+
     // After inbound is done (purge or direct from list), if anything is queued
     // outbound and the link is still alive, drain it before tearing down.
-    if (_activeNode && _activeLink && _activeLink.status() == RNS::Type::Link::ACTIVE
+    if (node && _activeLink && _activeLink.status() == RNS::Type::Link::ACTIVE
         && !_outQueue.empty()) {
         _step = SyncStep::Sending;
         _stepStartedMs = millis();
@@ -473,11 +524,11 @@ void PropagationManager::completeSync() {
         return;
     }
 
-    if (_activeNode) {
-        _activeNode->lastSyncMs = millis();
+    if (node) {
+        node->lastSyncMs = millis();
         _lastSyncSuccessMs = millis();
         Serial.printf("[PROP] sync complete for %s\n",
-                      bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+                      bytesToHex(node->destHash).substr(0, 8).c_str());
         persist();
     }
     if (_resourceInFlight) {
@@ -485,30 +536,34 @@ void PropagationManager::completeSync() {
         _outboundResource = {RNS::Type::NONE};
         _resourceInFlight = false;
     }
+    cancelPow();
     if (_activeLink) _activeLink.teardown();
     _activeLink = {RNS::Type::NONE};
     _activeDest = {RNS::Type::NONE};
-    _activeNode = nullptr;
+    _activeNodeHash = RNS::Bytes();
     _activeInstance = nullptr;
     _step = SyncStep::Idle;
     _state = PropSyncState::Idle;
 }
 
 void PropagationManager::abortSync(const char* why) {
-    if (_activeNode) {
-        _activeNode->syncFailures++;
+    if (PropagationNode* node = activeNode()) {
+        node->syncFailures++;
         Serial.printf("[PROP] sync aborted (%s) for %s\n", why ? why : "?",
-                      bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+                      bytesToHex(node->destHash).substr(0, 8).c_str());
+    } else {
+        Serial.printf("[PROP] sync aborted (%s) — node lost\n", why ? why : "?");
     }
     if (_resourceInFlight) {
         _outboundResource.cancel();
         _outboundResource = {RNS::Type::NONE};
         _resourceInFlight = false;
     }
+    cancelPow();
     if (_activeLink) _activeLink.teardown();
     _activeLink = {RNS::Type::NONE};
     _activeDest = {RNS::Type::NONE};
-    _activeNode = nullptr;
+    _activeNodeHash = RNS::Bytes();
     _activeInstance = nullptr;
     _step = SyncStep::Cooldown;
     _state = PropSyncState::Cooldown;
@@ -685,8 +740,19 @@ bool PropagationManager::decodeAnnounceAppData(const uint8_t* data, size_t len, 
                     off += consumed;
                     inner -= 1;
                 }
-                (void)inner;  // skip flexibility/peering_cost
-                break;
+                // Skip remaining inner elements (flexibility, peering_cost) so
+                // we can continue to idx 6 (the metadata dict with "name").
+                while (inner > 0 && off < len) {
+                    uint8_t skipT = data[off];
+                    if (skipT <= 0x7F || (skipT & 0xE0) == 0xE0) { off += 1; }
+                    else if (skipT == 0xCC) { off += 2; }
+                    else if (skipT == 0xCD) { off += 3; }
+                    else if (skipT == 0xCE) { off += 5; }
+                    else if (skipT == 0xCF) { off += 9; }
+                    else if (skipT == 0xC0 || skipT == 0xC2 || skipT == 0xC3) { off += 1; }
+                    else { off = len; break; }  // unknown — bail out cleanly
+                    inner--;
+                }
             } else if (t == 0xC0) { // nil → no stamps required
                 out.stampCost = 0;
                 off += 1;
@@ -920,8 +986,10 @@ bool PropagationManager::queueOutbound(const LXMFMessage& msg) {
         Serial.println("[PROP] outbound: no enabled node, refusing");
         return false;
     }
-    if (enabled->stampCost > 0) {
-        Serial.printf("[PROP] outbound: enabled node requires stamp_cost=%u (V1 unsupported), refusing\n",
+    if (enabled->stampCost > 32) {
+        // Anything beyond ~30-bit cost is impractical on this hardware even
+        // with hardware SHA — refuse rather than burn cycles for hours.
+        Serial.printf("[PROP] outbound: stamp_cost=%u too high for ESP32 worker, refusing\n",
                       enabled->stampCost);
         return false;
     }
@@ -977,20 +1045,37 @@ bool PropagationManager::sendOneOutbound() {
     lxmfData.insert(lxmfData.end(), msg.destHash.data(), msg.destHash.data() + 16);
     lxmfData.insert(lxmfData.end(), encrypted.data(), encrypted.data() + encrypted.size());
 
-    if (_activeNode && _activeNode->stampCost > 0) {
-        Serial.printf("[PROP] node requires stamp_cost=%u — skipping (V1 unsupported)\n",
-                      _activeNode->stampCost);
-        _outQueue.pop_front();
-        persistOutQueue();
-        return false;
+    PropagationNode* node = activeNode();
+    if (node && node->stampCost > 0) {
+        // Kick PoW worker; send deferred to finalizeStampedSend().
+        uint8_t tid[32];
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        mbedtls_sha256_starts_ret(&ctx, 0);
+        mbedtls_sha256_update_ret(&ctx, lxmfData.data(), lxmfData.size());
+        mbedtls_sha256_finish_ret(&ctx, tid);
+        mbedtls_sha256_free(&ctx);
+
+        _stampingLxmData = std::move(lxmfData);
+        uint32_t cost = node->stampCost;
+        Serial.printf("[PROP] starting PoW for stamp_cost=%u (~%u attempts expected)\n",
+                      (unsigned)cost,
+                      (unsigned)(1u << (cost > 30 ? 30 : cost)));
+        startPow(tid, (int)cost);
+        return true;  // stay in Sending; finalizeStampedSend completes the cycle
     }
 
-    // propagation_packed = msgpack [time, [lxmf_data]]  (LXMessage.py:433)
+    // LXMRouter.py:1494 always strips the last 32 bytes as the stamp;
+    // for cost=0, zero-fill satisfies the 1<<256 difficulty bound.
+    std::vector<uint8_t> stamped = lxmfData;
+    stamped.resize(stamped.size() + LXStamper::STAMP_SIZE, 0);
+
+    // propagation_packed = msgpack [time, [lxmf_data || stamp]]  (LXMessage.py:433)
     MsgPack::Packer packer;
     packer.pack(MsgPack::arr_size_t(2));
     packer.pack((double)(msg.timestamp > 0 ? msg.timestamp : (millis() / 1000.0)));
     packer.pack(MsgPack::arr_size_t(1));
-    packer.packBinary(lxmfData.data(), lxmfData.size());
+    packer.packBinary(stamped.data(), stamped.size());
     RNS::Bytes propagationPacked(packer.data(), packer.size());
 
     if (propagationPacked.size() <= RNS::Type::Reticulum::MDU) {
@@ -1060,6 +1145,128 @@ bool PropagationManager::persistOutQueue() {
     String json;
     serializeJson(doc, json);
     return _flash->writeString(kOutQueuePath, json);
+}
+
+void PropagationManager::powTaskEntry(void* arg) {
+    auto* self = static_cast<PropagationManager*>(arg);
+    self->_powAttempts.store(0);
+
+    uint8_t stamp[LXStamper::STAMP_SIZE];
+    bool ok = LXStamper::generate(
+        self->_powTransientId, self->_powCost, stamp,
+        [self]() { return self->_powAbortFlag.load(); },
+        [self](uint64_t att) {
+            self->_powAttempts.store(att);
+            // Yield to avoid starving the IDLE task watchdog on this core.
+            taskYIELD();
+        });
+
+    if (self->_powAbortFlag.load()) {
+        self->_powState.store(PowState::Aborted);
+    } else if (ok) {
+        memcpy(self->_powResultStamp, stamp, LXStamper::STAMP_SIZE);
+        self->_powState.store(PowState::Done);
+    } else {
+        self->_powState.store(PowState::Failed);
+    }
+    self->_powTask = nullptr;
+    vTaskDelete(NULL);
+}
+
+void PropagationManager::startPow(const uint8_t transientId[32], int cost) {
+    cancelPow();
+    memcpy(_powTransientId, transientId, 32);
+    _powCost = cost;
+    _powAttempts.store(0);
+    _powAbortFlag.store(false);
+    _powStartedMs = millis();
+    _powState.store(PowState::Running);
+    // Pin to core 0 — Arduino loop, LVGL, and Reticulum all run on core 1.
+    BaseType_t rc = xTaskCreatePinnedToCore(
+        powTaskEntry, "lxmstamp",
+        /*stack=*/8192, this, /*priority=*/1, &_powTask, /*core=*/0);
+    if (rc != pdPASS) {
+        Serial.println("[PROP] xTaskCreate for PoW failed");
+        _powTask = nullptr;
+        _powState.store(PowState::Failed);
+    }
+}
+
+void PropagationManager::cancelPow() {
+    if (_powState.load() == PowState::Running) {
+        Serial.println("[PROP] cancelling PoW worker");
+        _powAbortFlag.store(true);
+        // The worker will check the flag and exit; give it a few ticks.
+        for (int i = 0; i < 50 && _powState.load() == PowState::Running; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        // Worker didn't honor the abort in time — force-delete so a stale
+        // Done/Failed store can't surface against a torn-down send context.
+        if (_powState.load() == PowState::Running && _powTask) {
+            Serial.println("[PROP] PoW worker unresponsive — force-deleting task");
+            vTaskDelete(_powTask);
+        }
+    }
+    _powState.store(PowState::Idle);
+    _powAbortFlag.store(false);
+    _powTask = nullptr;
+    _stampingLxmData.clear();
+}
+
+void PropagationManager::finalizeStampedSend() {
+    if (_outQueue.empty() || _stampingLxmData.empty() || !_activeLink ||
+        _activeLink.status() != RNS::Type::Link::ACTIVE) {
+        Serial.println("[PROP] finalizeStampedSend: state lost; skipping");
+        _powState.store(PowState::Idle);
+        _stampingLxmData.clear();
+        if (!_outQueue.empty()) { _outQueue.pop_front(); persistOutQueue(); }
+        _stepStartedMs = 0;
+        return;
+    }
+
+    Serial.printf("[PROP] PoW done: %llu attempts in %lu ms\n",
+                  (unsigned long long)_powAttempts.load(),
+                  (unsigned long)(millis() - _powStartedMs));
+
+    LXMFMessage msg = _outQueue.front();
+
+    // lxm_data with stamp appended (LXStamper.py:53-65 expects this layout)
+    std::vector<uint8_t> stamped = _stampingLxmData;
+    stamped.insert(stamped.end(), _powResultStamp, _powResultStamp + LXStamper::STAMP_SIZE);
+
+    MsgPack::Packer packer;
+    packer.pack(MsgPack::arr_size_t(2));
+    packer.pack((double)(msg.timestamp > 0 ? msg.timestamp : (millis() / 1000.0)));
+    packer.pack(MsgPack::arr_size_t(1));
+    packer.packBinary(stamped.data(), stamped.size());
+    RNS::Bytes propagationPacked(packer.data(), packer.size());
+
+    Serial.printf("[PROP] sending stamped propagated msg (%u bytes packed)\n",
+                  (unsigned)propagationPacked.size());
+
+    if (propagationPacked.size() <= RNS::Type::Reticulum::MDU) {
+        RNS::Packet pkt(_activeLink, propagationPacked);
+        pkt.send();
+        _outQueue.pop_front();
+        persistOutQueue();
+    } else {
+        _resourceInFlight = true;
+        _resourceStartedMs = millis();
+        _outboundResource = RNS::Resource(
+            propagationPacked, _activeLink,
+            true, false,
+            onOutboundResourceConcludedCb, nullptr, 0.0);
+        if (!_outboundResource) {
+            Serial.println("[PROP] stamped Resource construction failed; dropping");
+            _resourceInFlight = false;
+            _outQueue.pop_front();
+            persistOutQueue();
+        }
+    }
+
+    _stampingLxmData.clear();
+    _powState.store(PowState::Idle);
+    _stepStartedMs = 0;
 }
 
 bool PropagationManager::loadOutQueue() {
