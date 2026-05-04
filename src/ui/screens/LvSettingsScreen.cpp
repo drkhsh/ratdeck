@@ -1095,6 +1095,16 @@ void LvSettingsScreen::buildItems() {
     }
     {
         SettingItem item;
+        item.label = "Fallback on Fail";
+        item.type = SettingType::TOGGLE;
+        item.getter = [this]() { return (_prop && _prop->autoPropagateOnFail()) ? 1 : 0; };
+        item.setter = [this](int v) { if (_prop) _prop->setAutoPropagateOnFail(v != 0); };
+        item.formatter = [](int v) { return String(v ? "ON" : "OFF"); };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
         item.label = "Sync Now";
         item.type = SettingType::ACTION;
         item.formatter = [](int) { return String("[Enter]"); };

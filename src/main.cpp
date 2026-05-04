@@ -708,6 +708,12 @@ void setup() {
     propagationHandler = RNS::HAnnounceHandler(propagationManager);
     RNS::Transport::register_announce_handler(propagationHandler);
 
+    lxmf.setPropagationFallback([](const LXMFMessage& msg) -> bool {
+        if (!propagationManager) return false;
+        if (!propagationManager->autoPropagateOnFail()) return false;
+        return propagationManager->queueOutbound(msg);
+    });
+
     // No default TCP hub.  Users opt in via Settings → TCP Server →
     // "Ratspeak Hub" (seeds rns.ratspeak.org) or "Custom" (host/port).
 

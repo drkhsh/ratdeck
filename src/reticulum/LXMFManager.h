@@ -21,7 +21,9 @@ public:
 
     using MessageCallback = std::function<void(const LXMFMessage&)>;
     using StatusCallback = std::function<void(const std::string& peerHex, double timestamp, uint32_t savedCounter, LXMFStatus status)>;
+    using PropagationFallback = std::function<bool(const LXMFMessage&)>;
     void setStatusCallback(StatusCallback cb) { _statusCb = cb; }
+    void setPropagationFallback(PropagationFallback cb) { _propFallback = cb; }
 
     bool begin(ReticulumManager* rns, MessageStore* store);
     void loop();
@@ -60,6 +62,7 @@ private:
     MessageStore* _store = nullptr;
     MessageCallback _onMessage;
     StatusCallback _statusCb;
+    PropagationFallback _propFallback;
     std::deque<LXMFMessage> _outQueue;
 
     // Outbound link state (opportunistic-first, link upgrades in background)

@@ -604,7 +604,17 @@ void LXMFManager::handleProofTimeoutHash(const std::string& receiptHash) {
 
     p.proofAttempts++;
     bool retry = p.proofAttempts < 3 && (int)_instance->_outQueue.size() < RATDECK_MAX_OUTQUEUE;
-    LXMFStatus nextStatus = retry ? LXMFStatus::QUEUED : LXMFStatus::FAILED;
+    bool propagated = false;
+    if (!retry && _instance->_propFallback) {
+        // Propagation accepted → report SENT (recipient pulls from node).
+        propagated = _instance->_propFallback(p.msg);
+        if (propagated) {
+            Serial.printf("[LXMF] Direct exhausted, handed to propagation: %s\n",
+                          p.peerHex.substr(0, 8).c_str());
+        }
+    }
+    LXMFStatus nextStatus = retry ? LXMFStatus::QUEUED
+                                   : (propagated ? LXMFStatus::SENT : LXMFStatus::FAILED);
 
     if (_instance->_store) {
         if (p.savedCounter > 0) {

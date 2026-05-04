@@ -6,9 +6,11 @@
 #include <Identity.h>
 #include <Destination.h>
 #include <Link.h>
+#include "LXMFMessage.h"
 #include <vector>
 #include <string>
 #include <map>
+#include <deque>
 
 class FlashStore;
 class ReticulumManager;
@@ -76,6 +78,12 @@ public:
     uint32_t syncIntervalSec() const { return _syncIntervalSec; }
     void setSyncIntervalSec(uint32_t s);
 
+    bool autoPropagateOnFail() const { return _autoPropagateOnFail; }
+    void setAutoPropagateOnFail(bool e);
+
+    bool queueOutbound(const LXMFMessage& msg);
+    int outboundQueueSize() const { return (int)_outQueue.size(); }
+
 private:
     enum class SyncStep : uint8_t {
         Idle = 0,
@@ -84,6 +92,7 @@ private:
         Listing,      // /get [None,None] in flight, server returns transient ids
         Fetching,     // /get [wants, [], kb] in flight, server returns blobs
         Purging,      // /get [None, haves] in flight (fire-and-forget)
+        Sending,      // draining _outQueue over the active link
         Cooldown,     // recent failure, idling before next attempt
     };
 
@@ -105,6 +114,9 @@ private:
     void issueListRequest();
     void issueFetchRequest();
     void issuePurgeRequest(const std::vector<RNS::Bytes>& transientIds);
+    bool sendOneOutbound();           // returns true if a send was attempted
+    bool persistOutQueue();
+    bool loadOutQueue();
 
     static void onLinkEstablishedCb(RNS::Link& link);
     static void onLinkClosedCb(RNS::Link& link);
@@ -132,7 +144,9 @@ private:
     std::map<std::string, unsigned long> _delivered;
 
     bool _autoSyncEnabled = false;
+    bool _autoPropagateOnFail = false;
     uint32_t _syncIntervalSec = 600;
+    std::deque<LXMFMessage> _outQueue;
     PropSyncState _state = PropSyncState::Idle;
     unsigned long _lastAutoSyncMs = 0;
     unsigned long _lastSyncSuccessMs = 0;
@@ -153,7 +167,9 @@ private:
 
     static constexpr const char* kConfigPath = "/propagation.json";
     static constexpr const char* kDeliveredPath = "/propagation_delivered.json";
+    static constexpr const char* kOutQueuePath = "/propagation_outbound.json";
     static constexpr size_t kMaxCandidates = 16;
     static constexpr size_t kMaxNodes = 8;
     static constexpr size_t kMaxDelivered = 512;
+    static constexpr size_t kMaxOutQueue = 32;
 };
