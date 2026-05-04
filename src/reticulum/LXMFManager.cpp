@@ -48,8 +48,44 @@ void LXMFManager::rememberMessageId(const std::string& msgIdHex) {
     }
 }
 
+void LXMFManager::requestPathThrottled(const RNS::Bytes& destHash) {
+    std::string key = destHash.toHex();
+    unsigned long now = millis();
+    auto it = _lastPathRequestMs.find(key);
+    if (it != _lastPathRequestMs.end() && (now - it->second) < PATH_REQUEST_THROTTLE_MS) {
+        return;  // throttled — recent request still in flight or just answered
+    }
+    // Cap map growth — unique sender hashes from a busy mesh otherwise
+    // accumulate up to PATH_REQ_ENTRY_MAX_AGE_MS + sweep lag before eviction.
+    if (it == _lastPathRequestMs.end() && _lastPathRequestMs.size() >= PATH_REQ_MAP_MAX) {
+        RNS::Transport::request_path(destHash);
+        return;
+    }
+    _lastPathRequestMs[key] = now;
+    RNS::Transport::request_path(destHash);
+}
+
+void LXMFManager::forcePathRefresh(const RNS::Bytes& destHash) {
+    // Bypass the throttle — used when a proof timed out and we suspect the
+    // cached path is stale. (We deliberately don't call remove_path because in
+    // microReticulum that also wipes the cached announce file.)
+    std::string key = destHash.toHex();
+    _lastPathRequestMs[key] = millis();
+    RNS::Transport::request_path(destHash);
+}
+
+void LXMFManager::sweepPathRequests(unsigned long now) {
+    if (now - _lastPathSweepMs < 30000) return;
+    _lastPathSweepMs = now;
+    for (auto it = _lastPathRequestMs.begin(); it != _lastPathRequestMs.end();) {
+        if (now - it->second > PATH_REQ_ENTRY_MAX_AGE_MS) it = _lastPathRequestMs.erase(it);
+        else ++it;
+    }
+}
+
 void LXMFManager::loop() {
     unsigned long now = millis();
+    sweepPathRequests(now);
     for (auto it = _pendingProofs.begin(); it != _pendingProofs.end(); ) {
         if ((now - it->second.createdMs) > 65000UL) {
             std::string rh = it->first;
@@ -222,7 +258,7 @@ bool LXMFManager::sendDirect(LXMFMessage& msg) {
         Serial.printf("[LXMF] Requesting path/identity for %s (attempt %d/%d)\n",
                       msg.destHash.toHex().substr(0, 8).c_str(),
                       msg.retries, LXMF_DISCOVERY_MAX_ATTEMPTS);
-        RNS::Transport::request_path(msg.destHash);
+        requestPathThrottled(msg.destHash);
         if (msg.retries >= LXMF_DISCOVERY_MAX_ATTEMPTS) {
             Serial.printf("[LXMF] No identity/path for %s after ~60s — marking FAILED\n",
                           msg.destHash.toHex().substr(0, 8).c_str(), msg.retries);
@@ -242,7 +278,7 @@ bool LXMFManager::sendDirect(LXMFMessage& msg) {
         Serial.printf("[LXMF] No path for %s, requesting (attempt %d/%d)\n",
                       msg.destHash.toHex().substr(0, 8).c_str(),
                       msg.retries, LXMF_DISCOVERY_MAX_ATTEMPTS);
-        RNS::Transport::request_path(msg.destHash);
+        requestPathThrottled(msg.destHash);
         if (msg.retries >= LXMF_DISCOVERY_MAX_ATTEMPTS) {
             Serial.printf("[LXMF] No path for %s after ~60s — FAILED\n",
                           msg.destHash.toHex().substr(0, 8).c_str(), msg.retries);
@@ -581,8 +617,11 @@ void LXMFManager::handleProofTimeoutHash(const std::string& receiptHash) {
         p.msg.status = LXMFStatus::QUEUED;
         p.msg.retries = p.proofAttempts;
         p.msg.lastRetryMs = 0;
+        // Suspect the cached path is stale — force a fresh path request
+        // before the requeued attempt routes packets into the void again.
+        _instance->forcePathRefresh(p.msg.destHash);
         _instance->_outQueue.push_back(p.msg);
-        Serial.printf("[LXMF] Proof timeout; requeued %s attempt %u/3\n",
+        Serial.printf("[LXMF] Proof timeout; refreshed path + requeued %s attempt %u/3\n",
                       p.peerHex.substr(0, 8).c_str(), (unsigned)p.proofAttempts + 1);
     } else {
         Serial.printf("[LXMF] Proof timeout; marking FAILED for %s\n",
