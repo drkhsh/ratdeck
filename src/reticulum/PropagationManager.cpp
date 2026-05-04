@@ -5,7 +5,19 @@
 #include "storage/FlashStore.h"
 
 #include <ArduinoJson.h>
+#include <MsgPack.h>
 #include <algorithm>
+
+PropagationManager* PropagationManager::_activeInstance = nullptr;
+
+namespace {
+constexpr unsigned long RESOLVE_TIMEOUT_MS  = 30000;
+constexpr unsigned long LINK_TIMEOUT_MS     = 30000;
+constexpr unsigned long REQUEST_TIMEOUT_MS  = 60000;
+constexpr unsigned long COOLDOWN_MS         = 60000;
+constexpr uint8_t MAX_RESOLVE_REQUESTS      = 6;     // ~6 * 5s spaced via _stepStartedMs delta
+constexpr unsigned long RESOLVE_RETRY_MS    = 5000;
+}
 
 namespace {
 
@@ -47,6 +59,17 @@ bool sameHash(const RNS::Bytes& a, const RNS::Bytes& b) {
 
 }  // namespace
 
+void PropagationManager::received_announce(const RNS::Bytes& destination_hash,
+                                            const RNS::Identity& announced_identity,
+                                            const RNS::Bytes& app_data) {
+    std::string idHex = announced_identity ? announced_identity.hexhash() : std::string();
+    noteAnnounce(destination_hash, idHex, app_data.data(), app_data.size());
+    Serial.printf("[PROP-ANN] %s (id=%s) app_data=%dB\n",
+                  destination_hash.toHex().c_str(),
+                  idHex.substr(0, 8).c_str(),
+                  (int)app_data.size());
+}
+
 bool PropagationManager::begin(ReticulumManager* rns, LXMFManager* lxmf, FlashStore* flash) {
     _rns = rns;
     _lxmf = lxmf;
@@ -62,32 +85,323 @@ bool PropagationManager::begin(ReticulumManager* rns, LXMFManager* lxmf, FlashSt
 }
 
 void PropagationManager::loop() {
+    if (_step != SyncStep::Idle && _step != SyncStep::Cooldown) advance();
     if (!_autoSyncEnabled && !_syncRequested) return;
     tickAutoSync();
 }
 
 void PropagationManager::tickAutoSync() {
     unsigned long now = millis();
+    if (_step != SyncStep::Idle) return;
+    if (now < _cooldownUntilMs) return;
     bool dueByInterval = _autoSyncEnabled &&
         (_lastAutoSyncMs == 0 || (now - _lastAutoSyncMs) >= (unsigned long)_syncIntervalSec * 1000UL);
     bool dueByRequest = _syncRequested;
     if (!dueByInterval && !dueByRequest) return;
-    if (_state == PropSyncState::Connecting || _state == PropSyncState::Syncing) return;
 
     _syncRequested = false;
     _lastAutoSyncMs = now;
 
     for (auto& n : _nodes) {
         if (!n.enabled) continue;
+        if (!n.accepting) {
+            Serial.printf("[PROP] node %s is not accepting; skipping\n",
+                          bytesToHex(n.destHash).substr(0, 8).c_str());
+            continue;
+        }
         startSyncFor(n);
         return;  // one node at a time
     }
 }
 
 void PropagationManager::startSyncFor(PropagationNode& node) {
-    Serial.printf("[PROP] sync stub for node %s (not yet implemented)\n",
-                  bytesToHex(node.destHash).substr(0, 8).c_str());
+    _activeNode = &node;
+    _activeInstance = this;
+    _stepStartedMs = millis();
+    _resolveAttempts = 0;
+    _state = PropSyncState::Connecting;
+    _wantsList.clear();
+    _havesList.clear();
+
+    // Need both Identity (for Destination construction) and a Path (so RNS can
+    // route Link establishment packets). Both populate via Transport::request_path.
+    if (!RNS::Identity::recall(node.destHash) || !RNS::Transport::has_path(node.destHash)) {
+        RNS::Transport::request_path(node.destHash);
+        _resolveAttempts = 1;
+        _step = SyncStep::Resolving;
+        Serial.printf("[PROP] resolving %s\n", bytesToHex(node.destHash).substr(0, 8).c_str());
+        return;
+    }
+    _step = SyncStep::Resolving;
+    advance();
+}
+
+void PropagationManager::advance() {
+    if (!_activeNode) { _step = SyncStep::Idle; _state = PropSyncState::Idle; return; }
+    unsigned long now = millis();
+
+    switch (_step) {
+        case SyncStep::Resolving: {
+            RNS::Identity id = RNS::Identity::recall(_activeNode->destHash);
+            bool path = RNS::Transport::has_path(_activeNode->destHash);
+            if (id && path) {
+                _activeDest = RNS::Destination(id, RNS::Type::Destination::OUT,
+                                               RNS::Type::Destination::SINGLE,
+                                               "lxmf", "propagation");
+                _activeLink = RNS::Link(_activeDest, onLinkEstablishedCb, onLinkClosedCb);
+                _step = SyncStep::Linking;
+                _stepStartedMs = now;
+                _state = PropSyncState::Connecting;
+                Serial.printf("[PROP] linking to %s\n",
+                              bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+                return;
+            }
+            if ((now - _stepStartedMs) >= RESOLVE_TIMEOUT_MS) {
+                abortSync("resolve timeout");
+                return;
+            }
+            // Periodic re-request while we wait
+            if (_resolveAttempts < MAX_RESOLVE_REQUESTS &&
+                (now - _stepStartedMs) >= (unsigned long)_resolveAttempts * RESOLVE_RETRY_MS) {
+                RNS::Transport::request_path(_activeNode->destHash);
+                _resolveAttempts++;
+            }
+            return;
+        }
+        case SyncStep::Linking: {
+            if (_activeLink && _activeLink.status() == RNS::Type::Link::ACTIVE) {
+                handleLinkEstablished();
+                return;
+            }
+            if ((now - _stepStartedMs) >= LINK_TIMEOUT_MS) {
+                abortSync("link timeout");
+            }
+            return;
+        }
+        case SyncStep::Listing:
+        case SyncStep::Fetching: {
+            if ((now - _stepStartedMs) >= REQUEST_TIMEOUT_MS) {
+                abortSync("request timeout");
+            }
+            return;
+        }
+        default: return;
+    }
+}
+
+void PropagationManager::handleLinkEstablished() {
+    if (!_activeNode || !_activeLink || !_rns) { abortSync("no active state"); return; }
+    Serial.printf("[PROP] link ACTIVE to %s — identifying\n",
+                  bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+    _activeLink.identify(_rns->identity());
+    issueListRequest();
+}
+
+void PropagationManager::handleLinkClosed() {
+    if (_step == SyncStep::Idle || _step == SyncStep::Cooldown) return;
+    abortSync("link closed");
+}
+
+void PropagationManager::issueListRequest() {
+    // [None, None] — tells server to reply with the full transient_id list
+    // for the identified peer (LXMRouter.py:1445-1449).
+    MsgPack::Packer packer;
+    packer.to_array(nullptr, nullptr);
+    RNS::Bytes data(packer.data(), packer.size());
+
+    _step = SyncStep::Listing;
+    _state = PropSyncState::Syncing;
+    _stepStartedMs = millis();
+
+    auto rr = _activeLink.request(RNS::Bytes("/get"), data,
+                                  onListResponseCb, onListFailedCb, nullptr,
+                                  REQUEST_TIMEOUT_MS / 1000.0);
+    if (!rr) {
+        abortSync("list request rejected");
+    }
+}
+
+void PropagationManager::handleListResponse(const RNS::Bytes& payload) {
+    Serial.printf("[PROP] list response: %d bytes\n", (int)payload.size());
+
+    // Parse: msgpack array of 32-byte transient_id bins.
+    _wantsList.clear();
+    _havesList.clear();
+    const uint8_t* p = payload.data();
+    size_t len = payload.size();
+    if (len == 0) { Serial.println("[PROP] empty list — done"); completeSync(); return; }
+
+    size_t off = 0;
+    uint8_t a = p[off++];
+    size_t arrLen = 0;
+    if ((a & 0xF0) == 0x90) arrLen = a & 0x0F;
+    else if (a == 0xDC) { if (off + 2 > len) { abortSync("list parse"); return; }
+        arrLen = ((size_t)p[off] << 8) | p[off+1]; off += 2; }
+    else if (a == 0xDD) { if (off + 4 > len) { abortSync("list parse"); return; }
+        arrLen = ((size_t)p[off] << 24) | ((size_t)p[off+1] << 16) |
+                 ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
+    else { abortSync("list not array"); return; }
+
+    for (size_t i = 0; i < arrLen && off < len; i++) {
+        uint8_t bt = p[off++];
+        size_t blen = 0;
+        if (bt == 0xC4) { if (off >= len) break; blen = p[off++]; }
+        else if (bt == 0xC5) { if (off + 2 > len) break; blen = ((size_t)p[off] << 8) | p[off+1]; off += 2; }
+        else if (bt == 0xC6) { if (off + 4 > len) break;
+            blen = ((size_t)p[off] << 24) | ((size_t)p[off+1] << 16) |
+                   ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
+        else { Serial.printf("[PROP] list element type unexpected: 0x%02X\n", bt); break; }
+        if (off + blen > len || blen == 0) break;
+        RNS::Bytes tid(p + off, blen);
+        off += blen;
+        if (isDeliveredId(tid)) _havesList.push_back(tid);
+        else _wantsList.push_back(tid);
+    }
+
+    Serial.printf("[PROP] list: %d total, %d wants, %d already have\n",
+                  (int)arrLen, (int)_wantsList.size(), (int)_havesList.size());
+
+    if (_wantsList.empty()) {
+        completeSync();
+        return;
+    }
+    issueFetchRequest();
+}
+
+void PropagationManager::handleListFailed() {
+    abortSync("list request failed");
+}
+
+void PropagationManager::issueFetchRequest() {
+    // [wants, [], transfer_kb] — haves sent in separate purge request after ingest.
+    uint32_t kb = _activeNode->transferLimitKb > 0 ? _activeNode->transferLimitKb : 32;
+    MsgPack::Packer packer;
+    packer.pack(MsgPack::arr_size_t(3));
+    packer.pack(MsgPack::arr_size_t(_wantsList.size()));
+    for (const auto& tid : _wantsList) packer.packBinary(tid.data(), tid.size());
+    packer.pack(MsgPack::arr_size_t(0)); // empty haves
+    packer.pack(kb);
+    RNS::Bytes data(packer.data(), packer.size());
+
+    _step = SyncStep::Fetching;
+    _stepStartedMs = millis();
+    Serial.printf("[PROP] fetching %d msgs (limit %u kB)\n", (int)_wantsList.size(), kb);
+
+    auto rr = _activeLink.request(RNS::Bytes("/get"), data,
+                                  onFetchResponseCb, onFetchFailedCb, nullptr,
+                                  REQUEST_TIMEOUT_MS / 1000.0);
+    if (!rr) {
+        abortSync("fetch request rejected");
+    }
+}
+
+void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
+    Serial.printf("[PROP] fetch response: %d bytes\n", (int)payload.size());
+
+    // Parse: msgpack array of [dest_hash:16][pn_encrypted_payload] bins.
+    const uint8_t* p = payload.data();
+    size_t len = payload.size();
+    if (len == 0) { completeSync(); return; }
+
+    size_t off = 0;
+    uint8_t a = p[off++];
+    size_t arrLen = 0;
+    if ((a & 0xF0) == 0x90) arrLen = a & 0x0F;
+    else if (a == 0xDC) { if (off + 2 > len) { abortSync("fetch parse"); return; }
+        arrLen = ((size_t)p[off] << 8) | p[off+1]; off += 2; }
+    else if (a == 0xDD) { if (off + 4 > len) { abortSync("fetch parse"); return; }
+        arrLen = ((size_t)p[off] << 24) | ((size_t)p[off+1] << 16) |
+                 ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
+    else { abortSync("fetch not array"); return; }
+
+    int blobsLogged = 0;
+    for (size_t i = 0; i < arrLen && off < len; i++) {
+        uint8_t bt = p[off++];
+        size_t blen = 0;
+        if (bt == 0xC4) { if (off >= len) break; blen = p[off++]; }
+        else if (bt == 0xC5) { if (off + 2 > len) break; blen = ((size_t)p[off] << 8) | p[off+1]; off += 2; }
+        else if (bt == 0xC6) { if (off + 4 > len) break;
+            blen = ((size_t)p[off] << 24) | ((size_t)p[off+1] << 16) |
+                   ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
+        else { break; }
+        if (off + blen > len) break;
+        Serial.printf("[PROP] blob[%d] %u bytes  dest=%02X%02X%02X%02X..\n",
+                      i, (unsigned)blen,
+                      blen >= 1 ? p[off] : 0, blen >= 2 ? p[off+1] : 0,
+                      blen >= 3 ? p[off+2] : 0, blen >= 4 ? p[off+3] : 0);
+        off += blen;
+        blobsLogged++;
+    }
+    _activeNode->messagesReceived += blobsLogged;
+    completeSync();
+}
+
+void PropagationManager::handleFetchFailed() {
+    abortSync("fetch request failed");
+}
+
+void PropagationManager::completeSync() {
+    if (_activeNode) {
+        _activeNode->lastSyncMs = millis();
+        _lastSyncSuccessMs = millis();
+        Serial.printf("[PROP] sync complete for %s\n",
+                      bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+        persist();
+    }
+    if (_activeLink) _activeLink.teardown();
+    _activeLink = {RNS::Type::NONE};
+    _activeDest = {RNS::Type::NONE};
+    _activeNode = nullptr;
+    _activeInstance = nullptr;
+    _step = SyncStep::Idle;
     _state = PropSyncState::Idle;
+}
+
+void PropagationManager::abortSync(const char* why) {
+    if (_activeNode) {
+        _activeNode->syncFailures++;
+        Serial.printf("[PROP] sync aborted (%s) for %s\n", why ? why : "?",
+                      bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+    }
+    if (_activeLink) _activeLink.teardown();
+    _activeLink = {RNS::Type::NONE};
+    _activeDest = {RNS::Type::NONE};
+    _activeNode = nullptr;
+    _activeInstance = nullptr;
+    _step = SyncStep::Cooldown;
+    _state = PropSyncState::Cooldown;
+    _cooldownUntilMs = millis() + COOLDOWN_MS;
+    persist();
+}
+
+void PropagationManager::onLinkEstablishedCb(RNS::Link& link) {
+    (void)link;
+    if (_activeInstance) _activeInstance->handleLinkEstablished();
+}
+
+void PropagationManager::onLinkClosedCb(RNS::Link& link) {
+    (void)link;
+    if (_activeInstance) _activeInstance->handleLinkClosed();
+}
+
+void PropagationManager::onListResponseCb(const RNS::RequestReceipt& r) {
+    if (!_activeInstance) return;
+    _activeInstance->handleListResponse(r.get_response());
+}
+
+void PropagationManager::onListFailedCb(const RNS::RequestReceipt& r) {
+    (void)r;
+    if (_activeInstance) _activeInstance->handleListFailed();
+}
+
+void PropagationManager::onFetchResponseCb(const RNS::RequestReceipt& r) {
+    if (!_activeInstance) return;
+    _activeInstance->handleFetchResponse(r.get_response());
+}
+
+void PropagationManager::onFetchFailedCb(const RNS::RequestReceipt& r) {
+    (void)r;
+    if (_activeInstance) _activeInstance->handleFetchFailed();
 }
 
 bool PropagationManager::addNode(const RNS::Bytes& destHash, const std::string& identityHex,

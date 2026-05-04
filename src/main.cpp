@@ -42,6 +42,7 @@
 #include "storage/MessageStore.h"
 #include "reticulum/ReticulumManager.h"
 #include "reticulum/AnnounceManager.h"
+#include "reticulum/PropagationManager.h"
 #include "reticulum/LXMFManager.h"
 #include "reticulum/IdentityManager.h"
 #include "transport/LoRaInterface.h"
@@ -89,6 +90,8 @@ MessageStore messageStore;
 ReticulumManager rns;
 AnnounceManager* announceManager = nullptr;
 RNS::HAnnounceHandler announceHandler;
+PropagationManager* propagationManager = nullptr;
+RNS::HAnnounceHandler propagationHandler;
 LXMFManager lxmf;
 WiFiInterface* wifiImpl = nullptr;
 RNS::Interface wifiIface({RNS::Type::NONE});
@@ -685,6 +688,11 @@ void setup() {
     announceManager->loadNameCache();
     announceHandler = RNS::HAnnounceHandler(announceManager);
     RNS::Transport::register_announce_handler(announceHandler);
+
+    propagationManager = new PropagationManager();
+    propagationManager->begin(&rns, &lxmf, &flash);
+    propagationHandler = RNS::HAnnounceHandler(propagationManager);
+    RNS::Transport::register_announce_handler(propagationHandler);
 
     // No default TCP hub.  Users opt in via Settings → TCP Server →
     // "Ratspeak Hub" (seeds rns.ratspeak.org) or "Custom" (host/port).
@@ -1326,6 +1334,7 @@ void loop() {
     // 6. LXMF outgoing queue + announce manager deferred saves
     lxmf.loop();
     if (announceManager) announceManager->loop();
+    if (propagationManager) propagationManager->loop();
     audio.loop();
 
     // 7. WiFi STA connection handler

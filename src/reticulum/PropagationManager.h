@@ -2,6 +2,10 @@
 
 #include <Arduino.h>
 #include <Bytes.h>
+#include <Transport.h>
+#include <Identity.h>
+#include <Destination.h>
+#include <Link.h>
 #include <vector>
 #include <string>
 #include <map>
@@ -35,10 +39,17 @@ enum class PropSyncState : uint8_t {
     Cooldown  = 3, // recent failure, backing off
 };
 
-class PropagationManager {
+class PropagationManager : public RNS::AnnounceHandler {
 public:
+    PropagationManager() : RNS::AnnounceHandler("lxmf.propagation") {}
+
     bool begin(ReticulumManager* rns, LXMFManager* lxmf, FlashStore* flash);
     void loop();
+
+    // RNS::AnnounceHandler
+    void received_announce(const RNS::Bytes& destination_hash,
+                           const RNS::Identity& announced_identity,
+                           const RNS::Bytes& app_data) override;
 
     bool addNode(const RNS::Bytes& destHash, const std::string& identityHex, const std::string& name);
     bool removeNode(const RNS::Bytes& destHash);
@@ -66,6 +77,15 @@ public:
     void setSyncIntervalSec(uint32_t s);
 
 private:
+    enum class SyncStep : uint8_t {
+        Idle = 0,
+        Resolving,    // waiting for path + Identity::recall to populate
+        Linking,      // RNS::Link constructed, waiting for ACTIVE
+        Listing,      // /get [None,None] in flight, server returns transient ids
+        Fetching,     // /get [wants, [], kb] in flight, server returns blobs
+        Cooldown,     // recent failure, idling before next attempt
+    };
+
     bool persist();
     bool load();
     bool persistDelivered();
@@ -78,6 +98,25 @@ private:
 
     void tickAutoSync();
     void startSyncFor(PropagationNode& node);
+    void advance();
+    void abortSync(const char* why);
+    void completeSync();
+    void issueListRequest();
+    void issueFetchRequest();
+
+    static void onLinkEstablishedCb(RNS::Link& link);
+    static void onLinkClosedCb(RNS::Link& link);
+    static void onListResponseCb(const RNS::RequestReceipt& r);
+    static void onListFailedCb(const RNS::RequestReceipt& r);
+    static void onFetchResponseCb(const RNS::RequestReceipt& r);
+    static void onFetchFailedCb(const RNS::RequestReceipt& r);
+
+    void handleLinkEstablished();
+    void handleLinkClosed();
+    void handleListResponse(const RNS::Bytes& payload);
+    void handleListFailed();
+    void handleFetchResponse(const RNS::Bytes& payload);
+    void handleFetchFailed();
 
     ReticulumManager* _rns = nullptr;
     LXMFManager* _lxmf = nullptr;
@@ -96,6 +135,19 @@ private:
     unsigned long _lastAutoSyncMs = 0;
     unsigned long _lastSyncSuccessMs = 0;
     bool _syncRequested = false;
+
+    // Sync state machine
+    PropagationNode* _activeNode = nullptr;
+    RNS::Destination _activeDest{RNS::Type::NONE};
+    RNS::Link _activeLink{RNS::Type::NONE};
+    SyncStep _step = SyncStep::Idle;
+    unsigned long _stepStartedMs = 0;
+    uint8_t _resolveAttempts = 0;
+    std::vector<RNS::Bytes> _wantsList; // 32-byte transient ids we want
+    std::vector<RNS::Bytes> _havesList; // 32-byte transient ids we already have
+    unsigned long _cooldownUntilMs = 0;
+
+    static PropagationManager* _activeInstance;
 
     static constexpr const char* kConfigPath = "/propagation.json";
     static constexpr const char* kDeliveredPath = "/propagation_delivered.json";
