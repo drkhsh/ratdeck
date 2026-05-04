@@ -425,6 +425,10 @@ void LXMFManager::onLinkEstablished(RNS::Link& link) {
     });
 }
 
+void LXMFManager::ingestLxmFrame(const uint8_t* data, size_t len, const RNS::Bytes& destHash) {
+    processIncoming(data, len, destHash);
+}
+
 void LXMFManager::processIncoming(const uint8_t* data, size_t len, const RNS::Bytes& destHash) {
     Serial.printf("[LXMF-DIAG] processIncoming: %d bytes callerDestHash=%s\n",
         (int)len, destHash.size() > 0 ? destHash.toHex().substr(0, 16).c_str() : "EMPTY(link)");

@@ -12,6 +12,7 @@
 #include "hal/Power.h"
 #include "transport/WiFiInterface.h"
 #include "reticulum/ReticulumManager.h"
+#include "reticulum/PropagationManager.h"
 #include "reticulum/IdentityManager.h"
 #include <Arduino.h>
 #include <esp_system.h>
@@ -1050,6 +1051,154 @@ void LvSettingsScreen::buildItems() {
         [this](){
             if (_rebootNeeded) return String("Reboot pending");
             return (_sd && _sd->isReady()) ? String("SD ready") : String("Flash only");
+        }});
+
+    // ---- Propagation ----
+    int propStart = idx;
+    {
+        SettingItem item;
+        item.label = "Auto Sync";
+        item.type = SettingType::TOGGLE;
+        item.getter = [this]() { return (_prop && _prop->autoSyncEnabled()) ? 1 : 0; };
+        item.setter = [this](int v) { if (_prop) _prop->setAutoSyncEnabled(v != 0); };
+        item.formatter = [](int v) { return String(v ? "ON" : "OFF"); };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Sync Interval";
+        item.type = SettingType::INTEGER;
+        item.getter = [this]() { return _prop ? (int)_prop->syncIntervalSec() : 600; };
+        item.setter = [this](int v) { if (_prop) _prop->setSyncIntervalSec((uint32_t)v); };
+        item.formatter = [](int v) -> String {
+            if (v < 60) v = 60;
+            if (v < 60) return String(v) + "s";
+            if (v < 3600) return String(v / 60) + "m";
+            return String(v / 3600) + "h";
+        };
+        item.minVal = 60; item.maxVal = 3600; item.step = 60;
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Sync Now";
+        item.type = SettingType::ACTION;
+        item.formatter = [](int) { return String("[Enter]"); };
+        item.action = [this]() {
+            if (!_prop) return;
+            _prop->requestSyncNow();
+            if (_ui) _ui->lvStatusBar().showToast("Sync requested", 1200);
+        };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Active Node";
+        item.type = SettingType::READONLY;
+        item.formatter = [this](int) {
+            if (!_prop) return String("—");
+            for (const auto& n : _prop->nodes()) {
+                if (n.enabled) {
+                    String s;
+                    if (!n.name.empty()) s = String(n.name.c_str());
+                    else s = String(n.destHash.toHex().substr(0, 8).c_str());
+                    return s;
+                }
+            }
+            return String("none");
+        };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Last Sync";
+        item.type = SettingType::READONLY;
+        item.formatter = [this](int) -> String {
+            if (!_prop || _prop->lastSyncMs() == 0) return String("never");
+            unsigned long ago = (millis() - _prop->lastSyncMs()) / 1000UL;
+            if (ago < 60) return String(ago) + "s ago";
+            if (ago < 3600) return String(ago / 60) + "m ago";
+            return String(ago / 3600) + "h ago";
+        };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Use Latest Candidate";
+        item.type = SettingType::ACTION;
+        item.formatter = [this](int) -> String {
+            if (!_prop) return String("[Enter]");
+            int n = (int)_prop->candidates().size();
+            return n > 0 ? (String(n) + " seen") : String("none seen");
+        };
+        item.action = [this]() {
+            if (!_prop) return;
+            const auto& cands = _prop->candidates();
+            if (cands.empty()) {
+                if (_ui) _ui->lvStatusBar().showToast("No candidates yet", 1500);
+                return;
+            }
+            // Pick the most-recently-seen candidate
+            const PropagationNode* best = nullptr;
+            for (const auto& c : cands) {
+                if (!best || c.lastSeenMs > best->lastSeenMs) best = &c;
+            }
+            if (!best) return;
+            RNS::Bytes hash = best->destHash;
+            // Disable any currently-enabled node, then promote + enable this one
+            for (const auto& n : _prop->nodes()) {
+                if (n.enabled) _prop->enableNode(n.destHash, false);
+            }
+            _prop->promoteCandidate(hash);
+            _prop->enableNode(hash, true);
+            if (_ui) _ui->lvStatusBar().showToast("Node selected", 1200);
+            buildItems();
+            rebuildItemList();
+        };
+        _items.push_back(item);
+        idx++;
+    }
+    {
+        SettingItem item;
+        item.label = "Forget Node";
+        item.type = SettingType::ACTION;
+        item.formatter = [this](int) {
+            return (_prop && !_prop->nodes().empty()) ? String("[Enter]") : String("—");
+        };
+        item.action = [this]() {
+            if (!_prop) return;
+            // Forget the currently enabled node, or the first if none enabled
+            const PropagationNode* target = nullptr;
+            for (const auto& n : _prop->nodes()) {
+                if (n.enabled) { target = &n; break; }
+            }
+            if (!target && !_prop->nodes().empty()) target = &_prop->nodes().front();
+            if (!target) {
+                if (_ui) _ui->lvStatusBar().showToast("No nodes to forget", 1500);
+                return;
+            }
+            RNS::Bytes hash = target->destHash;
+            _prop->removeNode(hash);
+            if (_ui) _ui->lvStatusBar().showToast("Node forgotten", 1200);
+            buildItems();
+            rebuildItemList();
+        };
+        _items.push_back(item);
+        idx++;
+    }
+    _categories.push_back({"Propagation", propStart, idx - propStart,
+        [this]() -> String {
+            if (!_prop) return String("—");
+            for (const auto& n : _prop->nodes()) {
+                if (n.enabled) return String(_prop->autoSyncEnabled() ? "auto" : "manual");
+            }
+            int c = (int)_prop->candidates().size();
+            return c > 0 ? (String(c) + " candidates") : String("not configured");
         }});
 }
 

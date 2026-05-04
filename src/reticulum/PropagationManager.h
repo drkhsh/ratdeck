@@ -83,6 +83,7 @@ private:
         Linking,      // RNS::Link constructed, waiting for ACTIVE
         Listing,      // /get [None,None] in flight, server returns transient ids
         Fetching,     // /get [wants, [], kb] in flight, server returns blobs
+        Purging,      // /get [None, haves] in flight (fire-and-forget)
         Cooldown,     // recent failure, idling before next attempt
     };
 
@@ -103,6 +104,7 @@ private:
     void completeSync();
     void issueListRequest();
     void issueFetchRequest();
+    void issuePurgeRequest(const std::vector<RNS::Bytes>& transientIds);
 
     static void onLinkEstablishedCb(RNS::Link& link);
     static void onLinkClosedCb(RNS::Link& link);

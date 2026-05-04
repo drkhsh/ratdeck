@@ -185,6 +185,14 @@ void PropagationManager::advance() {
             }
             return;
         }
+        case SyncStep::Purging: {
+            // Already ingested — purge timeout is non-fatal; just complete.
+            if ((now - _stepStartedMs) >= REQUEST_TIMEOUT_MS) {
+                Serial.println("[PROP] purge timed out (ingested already, continuing)");
+                completeSync();
+            }
+            return;
+        }
         default: return;
     }
 }
@@ -298,6 +306,8 @@ void PropagationManager::issueFetchRequest() {
 void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
     Serial.printf("[PROP] fetch response: %d bytes\n", (int)payload.size());
 
+    if (!_rns || !_lxmf) { completeSync(); return; }
+
     // Parse: msgpack array of [dest_hash:16][pn_encrypted_payload] bins.
     const uint8_t* p = payload.data();
     size_t len = payload.size();
@@ -314,7 +324,10 @@ void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
                  ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
     else { abortSync("fetch not array"); return; }
 
-    int blobsLogged = 0;
+    const RNS::Bytes ourDest = _rns->destination().hash();
+    std::vector<RNS::Bytes> ingestedIds;
+    int ingested = 0, dropped = 0;
+
     for (size_t i = 0; i < arrLen && off < len; i++) {
         uint8_t bt = p[off++];
         size_t blen = 0;
@@ -324,16 +337,84 @@ void PropagationManager::handleFetchResponse(const RNS::Bytes& payload) {
             blen = ((size_t)p[off] << 24) | ((size_t)p[off+1] << 16) |
                    ((size_t)p[off+2] << 8) | p[off+3]; off += 4; }
         else { break; }
-        if (off + blen > len) break;
-        Serial.printf("[PROP] blob[%d] %u bytes  dest=%02X%02X%02X%02X..\n",
-                      i, (unsigned)blen,
-                      blen >= 1 ? p[off] : 0, blen >= 2 ? p[off+1] : 0,
-                      blen >= 3 ? p[off+2] : 0, blen >= 4 ? p[off+3] : 0);
+        if (off + blen > len || blen < 17) { off += blen; continue; }
+
+        const uint8_t* blob = p + off;
+        size_t blobLen = blen;
         off += blen;
-        blobsLogged++;
+
+        // transient_id = full_hash([dest:16][pn_encrypted]) — used by the node's
+        // index, matches what the listing step returned. Compute before split.
+        RNS::Bytes blobBytes(blob, blobLen);
+        RNS::Bytes transientId = RNS::Identity::full_hash(blobBytes);
+
+        RNS::Bytes destHash(blob, 16);
+        if (destHash != ourDest) {
+            Serial.printf("[PROP] blob[%d] destHash mismatch — dropping\n", (int)i);
+            dropped++;
+            continue;
+        }
+
+        RNS::Bytes encrypted(blob + 16, blobLen - 16);
+        RNS::Bytes plaintext = _rns->destination().decrypt(encrypted);
+        if (plaintext.size() < 80) {
+            Serial.printf("[PROP] blob[%d] decrypt failed (got %d bytes)\n",
+                          (int)i, (int)plaintext.size());
+            dropped++;
+            continue;
+        }
+
+        // Reassemble full LXM frame: [dest:16][src:16][sig:64][msgpack]
+        std::vector<uint8_t> full;
+        full.reserve(16 + plaintext.size());
+        full.insert(full.end(), blob, blob + 16);
+        full.insert(full.end(), plaintext.data(), plaintext.data() + plaintext.size());
+
+        Serial.printf("[PROP] blob[%d] %u bytes -> %u plaintext, ingesting\n",
+                      (int)i, (unsigned)blobLen, (unsigned)plaintext.size());
+        _lxmf->ingestLxmFrame(full.data(), full.size(), destHash);
+
+        recordDeliveredId(transientId);
+        ingestedIds.push_back(transientId);
+        ingested++;
     }
-    _activeNode->messagesReceived += blobsLogged;
-    completeSync();
+    _activeNode->messagesReceived += ingested;
+    Serial.printf("[PROP] fetch done: ingested=%d dropped=%d\n", ingested, dropped);
+
+    if (!ingestedIds.empty()) {
+        issuePurgeRequest(ingestedIds);
+    } else {
+        completeSync();
+    }
+}
+
+void PropagationManager::issuePurgeRequest(const std::vector<RNS::Bytes>& transientIds) {
+    // [None, [tids...]] — tells server to drop messages we just ingested
+    // (LXMRouter.py:1577-1583). Fire-and-forget; we move to Idle on response or fail.
+    MsgPack::Packer packer;
+    packer.pack(MsgPack::arr_size_t(2));
+    packer.pack(nullptr);
+    packer.pack(MsgPack::arr_size_t(transientIds.size()));
+    for (const auto& tid : transientIds) packer.packBinary(tid.data(), tid.size());
+    RNS::Bytes data(packer.data(), packer.size());
+
+    _step = SyncStep::Purging;
+    _stepStartedMs = millis();
+    Serial.printf("[PROP] purging %d msgs from node\n", (int)transientIds.size());
+
+    auto rr = _activeLink.request(RNS::Bytes("/get"), data,
+                                  [](const RNS::RequestReceipt&) {
+                                      if (_activeInstance) _activeInstance->completeSync();
+                                  },
+                                  [](const RNS::RequestReceipt&) {
+                                      // Purge failure isn't fatal — we already ingested.
+                                      // Server may re-send next sync; recordDeliveredId
+                                      // will filter them on the next list step.
+                                      if (_activeInstance) _activeInstance->completeSync();
+                                  },
+                                  nullptr,
+                                  REQUEST_TIMEOUT_MS / 1000.0);
+    if (!rr) completeSync();
 }
 
 void PropagationManager::handleFetchFailed() {
