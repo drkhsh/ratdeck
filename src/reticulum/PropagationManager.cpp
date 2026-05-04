@@ -79,8 +79,10 @@ bool PropagationManager::begin(ReticulumManager* rns, LXMFManager* lxmf, FlashSt
         return false;
     }
     load();
-    Serial.printf("[PROP] begin: %d configured node(s), auto=%d interval=%us\n",
-                  (int)_nodes.size(), _autoSyncEnabled ? 1 : 0, _syncIntervalSec);
+    loadOutQueue();
+    Serial.printf("[PROP] begin: %d configured node(s), auto=%d interval=%us, %d queued out\n",
+                  (int)_nodes.size(), _autoSyncEnabled ? 1 : 0, _syncIntervalSec,
+                  (int)_outQueue.size());
     return true;
 }
 
@@ -97,7 +99,8 @@ void PropagationManager::tickAutoSync() {
     bool dueByInterval = _autoSyncEnabled &&
         (_lastAutoSyncMs == 0 || (now - _lastAutoSyncMs) >= (unsigned long)_syncIntervalSec * 1000UL);
     bool dueByRequest = _syncRequested;
-    if (!dueByInterval && !dueByRequest) return;
+    bool dueByOutbound = !_outQueue.empty();
+    if (!dueByInterval && !dueByRequest && !dueByOutbound) return;
 
     _syncRequested = false;
     _lastAutoSyncMs = now;
@@ -190,6 +193,20 @@ void PropagationManager::advance() {
             if ((now - _stepStartedMs) >= REQUEST_TIMEOUT_MS) {
                 Serial.println("[PROP] purge timed out (ingested already, continuing)");
                 completeSync();
+            }
+            return;
+        }
+        case SyncStep::Sending: {
+            // Each outbound is fire-and-forget over the link — no per-message
+            // completion callback, so we just space them out.
+            if ((now - _stepStartedMs) >= 500) { // 500ms between sends
+                if (_outQueue.empty()) { completeSync(); return; }
+                if (!_activeLink || _activeLink.status() != RNS::Type::Link::ACTIVE) {
+                    abortSync("link died mid-send");
+                    return;
+                }
+                _stepStartedMs = now;
+                sendOneOutbound();
             }
             return;
         }
@@ -422,6 +439,17 @@ void PropagationManager::handleFetchFailed() {
 }
 
 void PropagationManager::completeSync() {
+    // After inbound is done (purge or direct from list), if anything is queued
+    // outbound and the link is still alive, drain it before tearing down.
+    if (_activeNode && _activeLink && _activeLink.status() == RNS::Type::Link::ACTIVE
+        && !_outQueue.empty()) {
+        _step = SyncStep::Sending;
+        _stepStartedMs = millis();
+        Serial.printf("[PROP] sending %d queued msg(s)\n", (int)_outQueue.size());
+        sendOneOutbound();
+        return;
+    }
+
     if (_activeNode) {
         _activeNode->lastSyncMs = millis();
         _lastSyncSuccessMs = millis();
@@ -719,6 +747,7 @@ bool PropagationManager::persist() {
     if (!_flash) return false;
     JsonDocument doc;
     doc["auto"] = _autoSyncEnabled;
+    doc["fallback"] = _autoPropagateOnFail;
     doc["interval"] = _syncIntervalSec;
     auto arr = doc["nodes"].to<JsonArray>();
     for (const auto& n : _nodes) {
@@ -751,6 +780,7 @@ bool PropagationManager::load() {
         return false;
     }
     _autoSyncEnabled = doc["auto"] | false;
+    _autoPropagateOnFail = doc["fallback"] | false;
     _syncIntervalSec = doc["interval"] | 600;
     _nodes.clear();
     for (JsonObject j : doc["nodes"].as<JsonArray>()) {
@@ -824,6 +854,149 @@ bool PropagationManager::loadDelivered() {
         std::string h = j["h"] | "";
         unsigned long t = j["t"] | 0UL;
         if (!h.empty()) _delivered[h] = t;
+    }
+    return true;
+}
+
+void PropagationManager::setAutoPropagateOnFail(bool e) {
+    if (_autoPropagateOnFail == e) return;
+    _autoPropagateOnFail = e;
+    persist();
+}
+
+bool PropagationManager::queueOutbound(const LXMFMessage& msg) {
+    if (_outQueue.size() >= kMaxOutQueue) {
+        Serial.println("[PROP] outbound queue full, dropping");
+        return false;
+    }
+    if (msg.destHash.size() != 16 || msg.sourceHash.size() != 16) {
+        Serial.println("[PROP] outbound: malformed dest/src hash");
+        return false;
+    }
+    _outQueue.push_back(msg);
+    persistOutQueue();
+    Serial.printf("[PROP] queued outbound for %s (qsize=%d)\n",
+                  msg.destHash.toHex().substr(0, 8).c_str(), (int)_outQueue.size());
+    return true;
+}
+
+bool PropagationManager::sendOneOutbound() {
+    if (!_rns || _outQueue.empty()) { completeSync(); return false; }
+    if (!_activeLink || _activeLink.status() != RNS::Type::Link::ACTIVE) return false;
+
+    // Take a copy so we can pop on success without affecting the in-flight send.
+    LXMFMessage msg = _outQueue.front();
+
+    // Recipient identity must be known to encrypt for them.
+    RNS::Identity rid = RNS::Identity::recall(msg.destHash);
+    if (!rid) {
+        Serial.printf("[PROP] outbound %s: no identity, dropping\n",
+                      msg.destHash.toHex().substr(0, 8).c_str());
+        _outQueue.pop_front();
+        persistOutQueue();
+        return false;
+    }
+
+    // packFull yields [src:16][sig:64][packed_content] — exactly what becomes
+    // the pn_encrypted plaintext (LXMessage.py:427).
+    std::vector<uint8_t> innerVec = msg.packFull(_rns->identity());
+    if (innerVec.empty()) {
+        Serial.println("[PROP] outbound: packFull failed");
+        _outQueue.pop_front();
+        persistOutQueue();
+        return false;
+    }
+    RNS::Bytes inner(innerVec.data(), innerVec.size());
+
+    RNS::Destination outDest(rid, RNS::Type::Destination::OUT,
+                             RNS::Type::Destination::SINGLE,
+                             "lxmf", "delivery");
+    RNS::Bytes encrypted = outDest.encrypt(inner);
+    if (encrypted.size() == 0) {
+        Serial.println("[PROP] outbound: encrypt failed");
+        _outQueue.pop_front();
+        persistOutQueue();
+        return false;
+    }
+
+    // lxmf_data = [dest:16] || encrypted_inner
+    std::vector<uint8_t> lxmfData;
+    lxmfData.reserve(16 + encrypted.size());
+    lxmfData.insert(lxmfData.end(), msg.destHash.data(), msg.destHash.data() + 16);
+    lxmfData.insert(lxmfData.end(), encrypted.data(), encrypted.data() + encrypted.size());
+
+    if (_activeNode && _activeNode->stampCost > 0) {
+        Serial.printf("[PROP] node requires stamp_cost=%u — skipping (V1 unsupported)\n",
+                      _activeNode->stampCost);
+        _outQueue.pop_front();
+        persistOutQueue();
+        return false;
+    }
+
+    // propagation_packed = msgpack [time, [lxmf_data]]  (LXMessage.py:433)
+    MsgPack::Packer packer;
+    packer.pack(MsgPack::arr_size_t(2));
+    packer.pack((double)(msg.timestamp > 0 ? msg.timestamp : (millis() / 1000.0)));
+    packer.pack(MsgPack::arr_size_t(1));
+    packer.packBinary(lxmfData.data(), lxmfData.size());
+    RNS::Bytes propagationPacked(packer.data(), packer.size());
+
+    if (propagationPacked.size() > RNS::Type::Reticulum::MDU) {
+        Serial.printf("[PROP] outbound %u bytes > MDU %u — Resource path not yet implemented; dropping\n",
+                      (unsigned)propagationPacked.size(), (unsigned)RNS::Type::Reticulum::MDU);
+        _outQueue.pop_front();
+        persistOutQueue();
+        return false;
+    }
+
+    Serial.printf("[PROP] sending propagated msg to %s (%u bytes packed)\n",
+                  msg.destHash.toHex().substr(0, 8).c_str(),
+                  (unsigned)propagationPacked.size());
+    RNS::Packet pkt(_activeLink, propagationPacked);
+    pkt.send();
+
+    _outQueue.pop_front();
+    persistOutQueue();
+    return true;
+}
+
+bool PropagationManager::persistOutQueue() {
+    if (!_flash) return false;
+    JsonDocument doc;
+    auto arr = doc.to<JsonArray>();
+    for (const auto& m : _outQueue) {
+        auto j = arr.add<JsonObject>();
+        j["d"] = m.destHash.toHex();
+        j["s"] = m.sourceHash.toHex();
+        j["c"] = m.content;
+        j["t"] = m.title;
+        j["ts"] = m.timestamp;
+    }
+    String json;
+    serializeJson(doc, json);
+    return _flash->writeString(kOutQueuePath, json);
+}
+
+bool PropagationManager::loadOutQueue() {
+    if (!_flash || !_flash->exists(kOutQueuePath)) return false;
+    String json = _flash->readString(kOutQueuePath);
+    if (json.length() == 0) return false;
+    JsonDocument doc;
+    if (deserializeJson(doc, json)) return false;
+    _outQueue.clear();
+    for (JsonObject j : doc.as<JsonArray>()) {
+        LXMFMessage m;
+        std::string dh = j["d"] | "";
+        std::string sh = j["s"] | "";
+        RNS::Bytes db, sb;
+        if (!hexToBytes(dh, db) || !hexToBytes(sh, sb)) continue;
+        m.destHash = db;
+        m.sourceHash = sb;
+        m.content = (const char*)(j["c"] | "");
+        m.title = (const char*)(j["t"] | "");
+        m.timestamp = j["ts"] | 0.0;
+        _outQueue.push_back(m);
+        if (_outQueue.size() >= kMaxOutQueue) break;
     }
     return true;
 }
