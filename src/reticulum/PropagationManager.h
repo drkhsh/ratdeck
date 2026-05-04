@@ -7,11 +7,14 @@
 #include <Destination.h>
 #include <Link.h>
 #include <Resource.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "LXMFMessage.h"
 #include <vector>
 #include <string>
 #include <map>
 #include <deque>
+#include <atomic>
 
 class FlashStore;
 class ReticulumManager;
@@ -154,8 +157,13 @@ private:
     unsigned long _lastSyncSuccessMs = 0;
     bool _syncRequested = false;
 
-    // Sync state machine
-    PropagationNode* _activeNode = nullptr;
+    // Sync state machine. _activeNodeHash is the durable handle — looking up
+    // via findNode() each tick avoids a dangling pointer if _nodes reallocates
+    // (e.g. user promotes a candidate mid-sync via the settings UI).
+    RNS::Bytes _activeNodeHash;
+    PropagationNode* activeNode() {
+        return _activeNodeHash.size() == 0 ? nullptr : findNode(_activeNodeHash);
+    }
     RNS::Destination _activeDest{RNS::Type::NONE};
     RNS::Link _activeLink{RNS::Type::NONE};
     SyncStep _step = SyncStep::Idle;
@@ -169,6 +177,23 @@ private:
     RNS::Resource _outboundResource{RNS::Type::NONE};
     bool _resourceInFlight = false;
     unsigned long _resourceStartedMs = 0;
+
+    // Stamp PoW worker (LXStamper). Pinned to core 0 so LVGL on core 1 keeps
+    // ticking. Atomics shuttle state across cores; main owns the buffers.
+    enum class PowState : uint8_t { Idle = 0, Running = 1, Done = 2, Aborted = 3, Failed = 4 };
+    TaskHandle_t          _powTask = nullptr;
+    std::atomic<PowState> _powState{PowState::Idle};
+    std::atomic<bool>     _powAbortFlag{false};
+    std::atomic<uint64_t> _powAttempts{0};
+    uint8_t               _powTransientId[32] = {};
+    int                   _powCost = 0;
+    uint8_t               _powResultStamp[32] = {};
+    unsigned long         _powStartedMs = 0;
+    std::vector<uint8_t>  _stampingLxmData;  // pre-stamp lxm_data for the in-flight msg
+    static void           powTaskEntry(void* arg);
+    void                  startPow(const uint8_t transientId[32], int cost);
+    void                  cancelPow();
+    void                  finalizeStampedSend();
 
     static PropagationManager* _activeInstance;
 
