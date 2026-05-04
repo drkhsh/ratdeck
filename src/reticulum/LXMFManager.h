@@ -88,10 +88,11 @@ private:
     static void handleProofTimeoutHash(const std::string& receiptHash);
     void registerProofTracking(RNS::PacketReceipt& receipt, const LXMFMessage& msg);
 
-    // Per-destination path request throttle. Without this, both queue retries
-    // and user-driven enqueues can blast Transport::request_path back-to-back
-    // for the same dest, flooding the network on stale paths.
-    static constexpr unsigned long PATH_REQUEST_THROTTLE_MS  = 15000;
+    // Per-destination path request throttle. Stays below
+    // LXMF_DISCOVERY_RETRY_INTERVAL_MS (10s) so every queue-retry's request
+    // actually goes out — at 15s every other retry was getting suppressed
+    // and discovery exhausted ~33% faster on bad/new networks.
+    static constexpr unsigned long PATH_REQUEST_THROTTLE_MS  = 4000;
     static constexpr unsigned long PATH_REQ_ENTRY_MAX_AGE_MS = 60000;
     static constexpr size_t        PATH_REQ_MAP_MAX          = 40;
     std::map<std::string, unsigned long> _lastPathRequestMs;
