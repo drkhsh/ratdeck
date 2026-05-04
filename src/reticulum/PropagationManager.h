@@ -6,6 +6,7 @@
 #include <Identity.h>
 #include <Destination.h>
 #include <Link.h>
+#include <Resource.h>
 #include "LXMFMessage.h"
 #include <vector>
 #include <string>
@@ -124,6 +125,7 @@ private:
     static void onListFailedCb(const RNS::RequestReceipt& r);
     static void onFetchResponseCb(const RNS::RequestReceipt& r);
     static void onFetchFailedCb(const RNS::RequestReceipt& r);
+    static void onOutboundResourceConcludedCb(const RNS::Resource& resource);
 
     void handleLinkEstablished();
     void handleLinkClosed();
@@ -162,6 +164,11 @@ private:
     std::vector<RNS::Bytes> _wantsList; // 32-byte transient ids we want
     std::vector<RNS::Bytes> _havesList; // 32-byte transient ids we already have
     unsigned long _cooldownUntilMs = 0;
+
+    // Holds the live Resource object for oversize outbound; prevents premature destruct.
+    RNS::Resource _outboundResource{RNS::Type::NONE};
+    bool _resourceInFlight = false;
+    unsigned long _resourceStartedMs = 0;
 
     static PropagationManager* _activeInstance;
 

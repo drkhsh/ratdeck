@@ -197,9 +197,32 @@ void PropagationManager::advance() {
             return;
         }
         case SyncStep::Sending: {
-            // Each outbound is fire-and-forget over the link — no per-message
-            // completion callback, so we just space them out.
-            if ((now - _stepStartedMs) >= 500) { // 500ms between sends
+            if (_resourceInFlight) {
+                // Resources can take seconds; bail if the link dies or the
+                // transfer stalls beyond the request timeout.
+                if (!_activeLink || _activeLink.status() != RNS::Type::Link::ACTIVE) {
+                    Serial.println("[PROP] link died during Resource transfer");
+                    _outboundResource.cancel();
+                    _outboundResource = {RNS::Type::NONE};
+                    _resourceInFlight = false;
+                    abortSync("link died mid-resource");
+                }
+                if ((now - _resourceStartedMs) >= 5UL * REQUEST_TIMEOUT_MS) {
+                    Serial.println("[PROP] Resource transfer timed out");
+                    _outboundResource.cancel();
+                    _outboundResource = {RNS::Type::NONE};
+                    _resourceInFlight = false;
+                    if (!_outQueue.empty()) {
+                        _outQueue.pop_front();
+                        persistOutQueue();
+                    }
+                    _stepStartedMs = 0;
+                }
+                return;
+            }
+            // Packet path is fire-and-forget — space them out so we don't
+            // hammer the link buffer.
+            if ((now - _stepStartedMs) >= 500) {
                 if (_outQueue.empty()) { completeSync(); return; }
                 if (!_activeLink || _activeLink.status() != RNS::Type::Link::ACTIVE) {
                     abortSync("link died mid-send");
@@ -457,6 +480,11 @@ void PropagationManager::completeSync() {
                       bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
         persist();
     }
+    if (_resourceInFlight) {
+        _outboundResource.cancel();
+        _outboundResource = {RNS::Type::NONE};
+        _resourceInFlight = false;
+    }
     if (_activeLink) _activeLink.teardown();
     _activeLink = {RNS::Type::NONE};
     _activeDest = {RNS::Type::NONE};
@@ -471,6 +499,11 @@ void PropagationManager::abortSync(const char* why) {
         _activeNode->syncFailures++;
         Serial.printf("[PROP] sync aborted (%s) for %s\n", why ? why : "?",
                       bytesToHex(_activeNode->destHash).substr(0, 8).c_str());
+    }
+    if (_resourceInFlight) {
+        _outboundResource.cancel();
+        _outboundResource = {RNS::Type::NONE};
+        _resourceInFlight = false;
     }
     if (_activeLink) _activeLink.teardown();
     _activeLink = {RNS::Type::NONE};
@@ -866,11 +899,30 @@ void PropagationManager::setAutoPropagateOnFail(bool e) {
 
 bool PropagationManager::queueOutbound(const LXMFMessage& msg) {
     if (_outQueue.size() >= kMaxOutQueue) {
-        Serial.println("[PROP] outbound queue full, dropping");
+        Serial.println("[PROP] outbound queue full, refusing");
         return false;
     }
     if (msg.destHash.size() != 16 || msg.sourceHash.size() != 16) {
-        Serial.println("[PROP] outbound: malformed dest/src hash");
+        Serial.println("[PROP] outbound: malformed dest/src hash, refusing");
+        return false;
+    }
+    // Upfront validation — if we'd certainly drop in sendOneOutbound, refuse
+    // here so LXMFManager keeps the message FAILED instead of misreporting SENT.
+    if (!RNS::Identity::recall(msg.destHash)) {
+        Serial.printf("[PROP] outbound: no identity for %s, refusing\n",
+                      msg.destHash.toHex().substr(0, 8).c_str());
+        return false;
+    }
+    // Check for an enabled node — propagation is useless without one.
+    PropagationNode* enabled = nullptr;
+    for (auto& n : _nodes) if (n.enabled) { enabled = &n; break; }
+    if (!enabled) {
+        Serial.println("[PROP] outbound: no enabled node, refusing");
+        return false;
+    }
+    if (enabled->stampCost > 0) {
+        Serial.printf("[PROP] outbound: enabled node requires stamp_cost=%u (V1 unsupported), refusing\n",
+                      enabled->stampCost);
         return false;
     }
     _outQueue.push_back(msg);
@@ -941,23 +993,56 @@ bool PropagationManager::sendOneOutbound() {
     packer.packBinary(lxmfData.data(), lxmfData.size());
     RNS::Bytes propagationPacked(packer.data(), packer.size());
 
-    if (propagationPacked.size() > RNS::Type::Reticulum::MDU) {
-        Serial.printf("[PROP] outbound %u bytes > MDU %u — Resource path not yet implemented; dropping\n",
-                      (unsigned)propagationPacked.size(), (unsigned)RNS::Type::Reticulum::MDU);
+    if (propagationPacked.size() <= RNS::Type::Reticulum::MDU) {
+        Serial.printf("[PROP] sending propagated msg to %s (%u bytes, Packet)\n",
+                      msg.destHash.toHex().substr(0, 8).c_str(),
+                      (unsigned)propagationPacked.size());
+        RNS::Packet pkt(_activeLink, propagationPacked);
+        pkt.send();
+        _outQueue.pop_front();
+        persistOutQueue();
+        return true;
+    }
+
+    // Oversize → Resource; _outboundResource keeps it alive until the
+    // concluded callback, which also pops the queue.
+    Serial.printf("[PROP] sending propagated msg to %s (%u bytes, Resource)\n",
+                  msg.destHash.toHex().substr(0, 8).c_str(),
+                  (unsigned)propagationPacked.size());
+    _resourceInFlight = true;
+    _resourceStartedMs = millis();
+    _outboundResource = RNS::Resource(
+        propagationPacked, _activeLink,
+        /*advertise=*/true, /*auto_compress=*/false,
+        onOutboundResourceConcludedCb,
+        /*progress_callback=*/nullptr,
+        /*timeout=*/0.0);
+    if (!_outboundResource) {
+        Serial.println("[PROP] Resource construction failed; dropping");
+        _resourceInFlight = false;
         _outQueue.pop_front();
         persistOutQueue();
         return false;
     }
-
-    Serial.printf("[PROP] sending propagated msg to %s (%u bytes packed)\n",
-                  msg.destHash.toHex().substr(0, 8).c_str(),
-                  (unsigned)propagationPacked.size());
-    RNS::Packet pkt(_activeLink, propagationPacked);
-    pkt.send();
-
-    _outQueue.pop_front();
-    persistOutQueue();
+    // Don't pop yet — pop happens in onOutboundResourceConcludedCb after
+    // checking COMPLETE vs FAILED.
     return true;
+}
+
+void PropagationManager::onOutboundResourceConcludedCb(const RNS::Resource& resource) {
+    if (!_activeInstance) return;
+    auto status = resource.status();
+    bool complete = (status == RNS::Type::Resource::COMPLETE);
+    Serial.printf("[PROP] outbound Resource concluded: status=%d (%s)\n",
+                  (int)status, complete ? "COMPLETE" : "FAILED");
+    if (!_activeInstance->_outQueue.empty()) {
+        _activeInstance->_outQueue.pop_front();
+        _activeInstance->persistOutQueue();
+    }
+    _activeInstance->_outboundResource = {RNS::Type::NONE};
+    _activeInstance->_resourceInFlight = false;
+    // advance() will pick up the next item on its next tick (Sending step)
+    _activeInstance->_stepStartedMs = 0;
 }
 
 bool PropagationManager::persistOutQueue() {
