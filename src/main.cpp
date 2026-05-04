@@ -1065,6 +1065,7 @@ void setup() {
     lvSettingsScreen.setTCPClients(&tcpClients);
     lvSettingsScreen.setRNS(&rns);
     lvSettingsScreen.setIdentityManager(&identityMgr);
+    if (propagationManager) lvSettingsScreen.setPropagationManager(propagationManager);
     lvSettingsScreen.setUIManager(&ui);
     lvSettingsScreen.setIdentityHash(rns.destinationHashStr());
     lvSettingsScreen.setDestinationHash(rns.destinationHashHex());

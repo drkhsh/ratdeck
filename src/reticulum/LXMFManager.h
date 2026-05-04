@@ -32,6 +32,9 @@ public:
                             const std::string& title = "");
     void setMessageCallback(MessageCallback cb) { _onMessage = cb; }
     int queuedCount() const { return _outQueue.size(); }
+
+    // Ingest an out-of-band LXM frame (e.g. from propagation); same path as direct delivery.
+    void ingestLxmFrame(const uint8_t* data, size_t len, const RNS::Bytes& destHash);
     uint32_t storeRevision() const { return _store ? _store->revision() : 0; }
     const std::vector<std::string>& conversations() const;
     std::vector<LXMFMessage> getMessages(const std::string& peerHex) const;
